@@ -1,0 +1,133 @@
+/** Small DOM helpers shared by the Shop, Links and Watch pages. Text is always added as text nodes, never as markup. */
+type Child = Node | string | null | undefined | false;
+type Props = Record<string, string | number | boolean | null | undefined | ((e: Event) => void)>;
+
+/** Tiny element builder. Keys starting with "on" are event listeners; everything else is an attribute (true = empty attribute). */
+export function el<K extends keyof HTMLElementTagNameMap>(tag: K, props: Props = {}, ...children: Child[]): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  for (const [k, v] of Object.entries(props)) {
+    if (v === null || v === undefined || v === false) continue;
+    if (k.startsWith('on') && typeof v === 'function') node.addEventListener(k.slice(2).toLowerCase(), v as EventListener);
+    else if (k === 'class') node.className = String(v);
+    else node.setAttribute(k, v === true ? '' : String(v));
+  }
+  put(node, ...children);
+  return node;
+}
+
+/** Appends children, skipping null and false. */
+export function put(node: Element, ...children: Child[]): void {
+  for (const c of children) if (c !== null && c !== undefined && c !== false) node.append(typeof c === 'string' ? document.createTextNode(c) : c);
+}
+
+export function clear(node: Element): void {
+  while (node.firstChild) node.removeChild(node.firstChild);
+}
+
+export function byId<T extends HTMLElement = HTMLElement>(id: string): T {
+  const n = document.getElementById(id);
+  if (!n) throw new Error('missing #' + id);
+  return n as T;
+}
+
+/** Copies text. Uses the clipboard API, then a hidden textarea; resolves false when both fail. */
+export async function copyText(text: string): Promise<boolean> {
+  try {
+    await navigator.clipboard.writeText(text);
+    return true;
+  } catch {
+    /* fall through */
+  }
+  try {
+    const ta = el('textarea', { 'aria-hidden': 'true', tabindex: '-1', readonly: true, class: 'ap-offscreen' });
+    ta.value = text;
+    document.body.append(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch {
+    return false;
+  }
+}
+
+/** Offers text as a file download. */
+export function downloadText(name: string, text: string, type = 'text/csv;charset=utf-8'): void {
+  const url = URL.createObjectURL(new Blob([text], { type }));
+  const a = el('a', { href: url, download: name, class: 'ap-offscreen' });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
+/** Puts our own generated QR svg markup (never user data) into a host. */
+export function setSvg(host: Element, svg: string): void {
+  const doc = new DOMParser().parseFromString(svg, 'image/svg+xml');
+  host.replaceChildren(document.importNode(doc.documentElement, true));
+}
+
+/** Briefly changes a button's text and marks it done (green, `.is-done`). */
+export function flashButton(btn: HTMLElement, text: string, ok: boolean, ms = 2200): void {
+  const prev = btn.dataset['label'] ?? btn.textContent ?? '';
+  btn.dataset['label'] = prev;
+  btn.textContent = text;
+  btn.classList.toggle('is-done', ok);
+  const t = Number(btn.dataset['timer'] ?? 0);
+  if (t) clearTimeout(t);
+  btn.dataset['timer'] = String(
+    setTimeout(() => {
+      btn.textContent = btn.dataset['label'] ?? prev;
+      btn.classList.remove('is-done');
+    }, ms),
+  );
+}
+
+/** The one wording for copy buttons: "Copied" when it worked, a hint when the browser refused. */
+export async function copyWithFlash(btn: HTMLElement, text: string): Promise<boolean> {
+  const ok = await copyText(text);
+  flashButton(btn, ok ? 'Copied' : 'Press Ctrl+C to copy', ok);
+  return ok;
+}
+
+export interface Modal {
+  dialog: HTMLDialogElement;
+  head: HTMLElement;
+  body: HTMLElement;
+  foot: HTMLElement;
+  open(opener?: Element | null): void;
+  close(): void;
+}
+
+/** A native modal dialog in the site's modal kit: X button, Escape, backdrop click, focus returned to the opener. */
+export function makeModal(id: string, title: string, wide = false): Modal {
+  const body = el('div', { class: 'm-body' });
+  const foot = el('div', { class: 'm-foot' });
+  const closeBtn = el('button', { type: 'button', class: 'm-x', 'aria-label': 'Close' }, '×');
+  const head = el('div', { class: 'm-head' }, el('h3', { id: id + '-title' }, title), closeBtn);
+  const dialog = el('dialog', { class: 'u-modal' + (wide ? ' wide' : ''), id, 'aria-labelledby': id + '-title' }, head, body, foot);
+  let opener: Element | null = null;
+  const close = () => {
+    if (dialog.open) dialog.close();
+  };
+  closeBtn.addEventListener('click', close);
+  dialog.addEventListener('click', (e) => {
+    if (e.target === dialog) close();
+  });
+  dialog.addEventListener('close', () => {
+    const o = opener as HTMLElement | null;
+    opener = null;
+    if (o && o.isConnected && typeof o.focus === 'function') o.focus();
+  });
+  return {
+    dialog,
+    head,
+    body,
+    foot,
+    open(o) {
+      opener = o ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+      if (!dialog.open) dialog.showModal();
+    },
+    close,
+  };
+}

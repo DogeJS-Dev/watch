@@ -1,0 +1,1209 @@
+import { EsploraBackend } from '@dogejs/backends/esplora';
+import { addressNetwork, exportListJson, parseAddressList, parseListJson, type ListItem, type Network } from './addresses.js';
+import { type Config, DEFAULT_CONFIG, INTERVALS, type IntervalSec } from './config.js';
+import { exportFileName, selectRecords, toCsv, type ExportRate, type ExportSource, DIRECTION_LABEL } from './csv.js';
+import { DEMO_ITEMS, DEMO_NETWORK, DEMO_RATE_E8, DemoSource } from './demo.js';
+import { clear, copyWithFlash, downloadText, el, makeModal, put } from './dom.js';
+import { ago, confirmationsText, hostOf, shorten } from './format.js';
+import { CURRENCY_LABEL, CURRENCY_SYMBOL, FIAT_CURRENCIES, formatDoge, formatFiat, formatScaled, isFiat, koinuToFiat, type Currency } from './money.js';
+import { qrSvg } from './qr.js';
+import { RateFeed, type FetchFn } from './rate.js';
+import { bucketSeries, pointsOf, sparkPaths, sumSeries } from './series.js';
+import { COMMUNITY_SERVERS, DEFAULT_EXPLORER, MAX_SERVERS, explorerLink, netLabel, serverFailure, validateExplorer, validateServerUrl } from './servers.js';
+import { renderCommunityRows } from '../shared/server-ui.js';
+import { rateControls } from '../shared/rate-ui.js';
+import { Store, type CacheEntry } from './store.js';
+import { PUBLIC_SERVICE_URL, budgetLine, isPublicService, makePublicService, pausedText, type PublicServiceTestHooks } from '../shared/public-service.js';
+import { publicServiceNotice, publicServiceRow } from '../shared/server-ui.js';
+import { checkServer, readAddress, type ChainSource, type ReadError, type ReadResult, type ServerHandle } from './sync.js';
+import { combinedActivity, totalOf, type AddressSummary, type Movement } from './txs.js';
+
+export interface AppDeps {
+  root: HTMLElement;
+  store: Store;
+  fetchFn: FetchFn;
+  now?: () => number;
+  makeSource?: (url: string) => ChainSource;
+  /** Tests: where the free public service is (a local fake) and its clock. */
+  publicHooks?: PublicServiceTestHooks;
+  /** Storage for the free service's request budget (shared by every DogeJS page). Default: localStorage. */
+  budgetStorage?: import('../shared/storage.js').StorageLike | null;
+  sleep?: (ms: number) => Promise<void>;
+  onTheme?: (t: 'light' | 'dark') => void;
+  /** Minutes east of UTC. Defaults to the browser's zone. */
+  tzOffsetMin?: () => number;
+}
+
+interface AddrView {
+  state: 'idle' | 'loading' | 'ok' | 'error';
+  summary?: AddressSummary;
+  /** ms the summary was read; undefined when it has never been read. */
+  savedAt?: number;
+  fromCache: boolean;
+  error?: ReadError;
+  result?: ReadResult;
+}
+
+type View = { kind: 'dash' } | { kind: 'addr'; address: string };
+type Dir = 'all' | 'received' | 'sent';
+
+const SPARK_DAYS = 90;
+const SPARK_BUCKETS = 36;
+const DAY = 86_400_000;
+
+export class WatchApp {
+  private cfg: Config;
+  private list: ListItem[];
+  private cache: Map<string, CacheEntry>;
+  private results = new Map<string, AddrView>();
+  private demo = false;
+  private demoNow = 0;
+  private demoHandles: ServerHandle[] = [];
+  private view: View = { kind: 'dash' };
+  private actFilter: Dir = 'all';
+  private actShown = 12;
+  private dFilter = { dir: 'all' as Dir, from: '', to: '' };
+  private dShown = 40;
+  private busy = false;
+  private lastRefresh = 0;
+  private offline = false;
+  private feed: RateFeed;
+  private handleCache = new Map<string, ServerHandle>();
+  private notice = '';
+  private publicBackend: ReturnType<typeof makePublicService> | undefined;
+  /** Set when the free service's budget is used up: no automatic refresh before then. */
+  private pausedUntil = 0;
+
+  private readonly app: HTMLElement;
+  private readonly bar: HTMLElement;
+  private readonly notes: HTMLElement;
+  private readonly body: HTMLElement;
+  private readonly live: HTMLElement;
+  private statusChip!: HTMLElement;
+  private refreshBtn!: HTMLButtonElement;
+  private readonly settings = makeModal('wa-settings', 'Settings', true);
+  private readonly addModal = makeModal('wa-add', 'Add addresses');
+  private readonly exportModal = makeModal('wa-export', 'Export transactions');
+  private readonly confirmModal = makeModal('wa-confirm', 'Are you sure?');
+  private settingsRate?: () => void;
+
+  constructor(private readonly deps: AppDeps) {
+    this.cfg = deps.store.loadConfig();
+    this.list = deps.store.loadList();
+    this.cache = deps.store.loadCache(this.list.map((i) => i.address));
+    this.feed = new RateFeed(deps.fetchFn, deps.now);
+    this.feed.seed(deps.store.loadRates() as never);
+    for (const [a, c] of this.cache) this.results.set(a, { state: 'idle', summary: c.summary, savedAt: c.savedAt, fromCache: true });
+
+    this.app = el('div', { class: 'wa-app', 'data-theme': this.cfg.theme });
+    this.bar = el('div', { class: 'wa-bar' });
+    this.notes = el('div', { class: 'ap-notices' });
+    this.body = el('div', { class: 'wa-body' });
+    this.live = el('p', { class: 'ap-offscreen', role: 'status', 'aria-live': 'polite' });
+    put(this.app, this.bar, this.notes, this.body, el('p', { class: 'wa-priv' }, 'A server you ask about an address learns that you are interested in it.'), this.live);
+    deps.root.append(this.app, this.settings.dialog, this.addModal.dialog, this.exportModal.dialog, this.confirmModal.dialog);
+    deps.onTheme?.(this.cfg.theme);
+
+    this.buildBar();
+    window.addEventListener('hashchange', () => this.route());
+    window.addEventListener('online', () => { this.offline = false; this.renderNotes(); void this.refresh(false); });
+    window.addEventListener('offline', () => { this.offline = true; this.renderAll(); });
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') this.tick(); });
+    window.setInterval(() => this.tick(), 20_000);
+    this.offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    this.route(true);
+    if (this.list.length) void this.refresh(false);
+    void this.refreshRate();
+  }
+
+  /* ---------- small helpers ---------- */
+
+  private now(): number {
+    return this.deps.now ? this.deps.now() : Date.now();
+  }
+  private persist(): void {
+    if (!this.demo) this.deps.store.saveConfig(this.cfg);
+  }
+  private network(): Network | null {
+    if (this.demo) return DEMO_NETWORK;
+    const first = this.list[0];
+    return first ? addressNetwork(first.address) : null;
+  }
+  private items(): readonly { address: string; label: string }[] {
+    return this.demo ? DEMO_ITEMS : this.list;
+  }
+  private labelOf(address: string): string {
+    return this.items().find((i) => i.address === address)?.label || '';
+  }
+  private nameOf(address: string): string {
+    return this.labelOf(address) || shorten(address, 6, 5);
+  }
+  private say(text: string): void {
+    this.live.textContent = '';
+    window.setTimeout(() => (this.live.textContent = text), 30);
+  }
+  private tz(): number {
+    return this.deps.tzOffsetMin ? this.deps.tzOffsetMin() : -new Date().getTimezoneOffset();
+  }
+  private dateText(ms: number): string {
+    return new Date(ms).toLocaleString(undefined, { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+  }
+
+  private rateInfo(): { currency: Currency; priceE8: bigint; source: string } | null {
+    if (this.demo) return { currency: 'USD', priceE8: BigInt(DEMO_RATE_E8), source: 'Simulated rate' };
+    const c = this.cfg.currency;
+    if (!isFiat(c)) return null;
+    const manual = this.cfg.manualRates[c];
+    if (manual) return { currency: c, priceE8: BigInt(manual), source: 'Rate set by hand' };
+    const q = this.feed.get(c);
+    if (!q) return null;
+    return { currency: c, priceE8: BigInt(q.priceE8), source: `${q.source}, fetched ${new Date(q.fetchedAt).toISOString().replace(/\.\d{3}Z$/, 'Z')}` };
+  }
+  private fiat(koinu: bigint): string {
+    const r = this.rateInfo();
+    if (!r || !isFiat(r.currency)) return '';
+    return formatFiat(koinuToFiat(koinu, r.priceE8), r.currency);
+  }
+  private async refreshRate(): Promise<void> {
+    if (this.demo || !isFiat(this.cfg.currency)) return;
+    if (!this.feed.canRefresh()) return;
+    if (await this.feed.refresh()) {
+      this.deps.store.saveRates(this.feed.all());
+      this.renderAll();
+      this.settingsRate?.();
+    }
+  }
+
+  /** The free public service is in use: a main network list, no main network server of yours, and not turned off. */
+  private usingPublic(): boolean {
+    return !this.demo && this.network() === 'mainnet' && this.cfg.freeService && !this.cfg.servers.some((s) => s.network === 'mainnet');
+  }
+  private publicSource(): ReturnType<typeof makePublicService> {
+    if (!this.publicBackend) {
+      let storage = this.deps.budgetStorage;
+      if (storage === undefined) {
+        try {
+          storage = globalThis.localStorage ?? null;
+        } catch {
+          storage = null;
+        }
+      }
+      this.publicBackend = makePublicService(storage, this.deps.publicHooks);
+    }
+    return this.publicBackend;
+  }
+  private publicHandle(): ServerHandle {
+    const key = PUBLIC_SERVICE_URL + '|mainnet';
+    let h = this.handleCache.get(key);
+    if (!h) {
+      h = { url: PUBLIC_SERVICE_URL, network: 'mainnet', source: this.publicSource() as unknown as ChainSource, historyLimit: 50 };
+      this.handleCache.set(key, h);
+    }
+    return h;
+  }
+  /** Seconds between automatic refreshes: yours, or slower for the free service so it uses at most about 60 requests an hour. */
+  private intervalSec(): number {
+    const s = this.cfg.intervalSec;
+    if (s <= 0 || !this.usingPublic()) return s;
+    return Math.max(s, 300, Math.ceil((3600 * (this.list.length + 1)) / 60));
+  }
+
+  private handles(): ServerHandle[] {
+    if (this.demo) return this.demoHandles;
+    const net = this.network();
+    if (!net) return [];
+    if (this.usingPublic()) return [this.publicHandle()];
+    return this.cfg.servers
+      .filter((s) => s.network === net)
+      .map((s) => {
+        const key = s.url + '|' + s.network;
+        let h = this.handleCache.get(key);
+        if (!h) {
+          h = { url: s.url, network: s.network, source: this.makeSource(s.url), ...(isPublicService(s.url) ? { historyLimit: 50 } : {}) };
+          this.handleCache.set(key, h);
+        }
+        return h;
+      });
+  }
+  private makeSource(url: string): ChainSource {
+    if (isPublicService(url)) return this.publicSource() as unknown as ChainSource;
+    return this.deps.makeSource ? this.deps.makeSource(url) : (new EsploraBackend({ baseUrl: url, timeoutMs: 12_000 }) as unknown as ChainSource);
+  }
+
+  /* ---------- refresh ---------- */
+
+  private tick(): void {
+    if (this.demo || this.busy || document.visibilityState !== 'visible') return;
+    const s = this.intervalSec();
+    if (this.pausedUntil > this.now()) return;
+    if (s > 0 && this.list.length && this.now() - this.lastRefresh >= s * 1000) void this.refresh(false);
+  }
+
+  async refresh(manual: boolean): Promise<void> {
+    if (this.busy) return;
+    const items = [...this.items()];
+    if (items.length === 0) return;
+    this.offline = typeof navigator !== 'undefined' && navigator.onLine === false;
+    if (this.offline && !this.demo) {
+      this.renderAll();
+      if (manual) this.say('You are offline.');
+      return;
+    }
+    this.busy = true;
+    this.updateBar();
+    const handles = this.handles();
+    for (const it of items) {
+      const v = this.results.get(it.address);
+      this.results.set(it.address, { ...(v ?? { fromCache: false }), state: 'loading', fromCache: v?.fromCache ?? false });
+    }
+    this.renderBody();
+    if (this.demo) await (this.deps.sleep ? this.deps.sleep(450) : new Promise((r) => window.setTimeout(r, 450)));
+    const queue = [...items];
+    const worker = async () => {
+      for (let it = queue.shift(); it; it = queue.shift()) {
+        const r = await readAddress(handles, it.address);
+        const at = this.now();
+        if (r.summary) {
+          this.results.set(it.address, { state: 'ok', summary: r.summary, savedAt: at, fromCache: false, result: r });
+          if (!this.demo) this.cache.set(it.address, { summary: r.summary, savedAt: at });
+        } else {
+          const old = this.results.get(it.address);
+          const keep = old?.summary ? { summary: old.summary } : {};
+          this.results.set(it.address, { state: 'error', ...keep, ...(old?.savedAt !== undefined ? { savedAt: old.savedAt } : {}), fromCache: true, ...(r.error ? { error: r.error } : {}), result: r });
+        }
+        this.renderBody();
+      }
+    };
+    await Promise.all(this.usingPublic() ? [worker()] : [worker(), worker(), worker()]);
+    const paused = [...this.results.values()].map((v) => v.error).find((e) => e?.kind === 'paused');
+    this.pausedUntil = paused?.retryAt ?? 0;
+    if (!this.demo) this.deps.store.saveCache(this.cache);
+    this.lastRefresh = this.now();
+    this.busy = false;
+    this.updateBar();
+    this.renderAll();
+    if (manual) this.say('Updated.');
+    void this.refreshRate();
+  }
+
+  /* ---------- routing ---------- */
+
+  private route(first = false): void {
+    const m = /^#a\/([A-Za-z0-9]+)$/.exec(location.hash);
+    const addr = m?.[1];
+    const prev = this.view;
+    if (addr && this.items().some((i) => i.address === addr)) {
+      this.view = { kind: 'addr', address: addr };
+      if (prev.kind !== 'addr' || prev.address !== addr) {
+        this.dFilter = { dir: 'all', from: '', to: '' };
+        this.dShown = 40;
+      }
+    } else this.view = { kind: 'dash' };
+    this.renderAll();
+    if (!first) {
+      const h = this.body.querySelector<HTMLElement>('[data-focus]');
+      h?.focus({ preventScroll: false });
+    }
+  }
+
+  /* ---------- rendering ---------- */
+
+  private renderAll(): void {
+    this.app.dataset.theme = this.cfg.theme;
+    this.updateBar();
+    this.renderNotes();
+    this.renderBody();
+  }
+
+  private buildBar(): void {
+    this.statusChip = el('span', { class: 'wa-chip', id: 'wa-status' });
+    this.refreshBtn = el('button', { type: 'button', class: 'u-btn alt sm', id: 'wa-refresh', onclick: () => void this.refresh(true) }, 'Refresh');
+    put(
+      this.bar,
+      el('div', { class: 'wa-bar-l' }, this.statusChip),
+      el(
+        'div',
+        { class: 'wa-bar-r' },
+        this.refreshBtn,
+        el('button', { type: 'button', class: 'u-btn accent sm', id: 'wa-add-btn', onclick: (e) => this.openAdd(e.currentTarget as Element) }, 'Add addresses'),
+        el('button', { type: 'button', class: 'u-btn alt sm', id: 'wa-export-btn', onclick: (e) => this.openExport(e.currentTarget as Element) }, 'Export CSV'),
+        el('button', { type: 'button', class: 'u-btn alt sm', id: 'wa-settings-btn', onclick: (e) => this.openSettings(e.currentTarget as Element) }, 'Settings'),
+      ),
+    );
+  }
+
+  private updateBar(): void {
+    const has = this.items().length > 0;
+    this.refreshBtn.disabled = this.busy || !has;
+    this.refreshBtn.textContent = this.busy ? 'Refreshing…' : 'Refresh';
+    (this.bar.querySelector('#wa-export-btn') as HTMLButtonElement).disabled = !has;
+    const chip = this.statusChip;
+    chip.className = 'wa-chip';
+    clear(chip);
+    if (this.demo) {
+      chip.classList.add('has-demo');
+      chip.append(el('span', { class: 'ap-demo' }, 'Demo'), 'Simulated data');
+    } else if (this.offline && has) {
+      chip.append('Offline · saved data');
+    } else if (this.busy) {
+      chip.append(this.usingPublic() ? 'Reading from the free service…' : 'Reading from your server…');
+    } else if (!has) {
+      chip.append('No addresses yet');
+    } else if (this.handles().length === 0) {
+      chip.append('No server yet');
+    } else if (this.lastRefresh) {
+      chip.classList.add('is-ok');
+      chip.append(`Updated ${ago(this.lastRefresh, this.now())}`);
+    } else {
+      chip.append('Not read yet');
+    }
+  }
+
+  private renderNotes(): void {
+    clear(this.notes);
+    const add = (cls: string, ...kids: (Node | string)[]) => this.notes.append(el('div', { class: 'ap-notice ' + cls, role: 'note' }, ...kids));
+    if (this.demo) {
+      add('is-demo', el('span', {}, 'This is a demo with simulated test network addresses. Nothing is read from a network and nothing is saved.'), el('button', { type: 'button', class: 'u-btn alt sm', id: 'wa-leave-demo', onclick: () => this.leaveDemo() }, 'Leave the demo'));
+      return;
+    }
+    if (!this.deps.store.ok) add('is-warn', 'This browser would not save your list, so it will be gone when you close this page. Export it from Settings to keep a copy.');
+    if (this.offline && this.list.length) add('is-warn', 'You are offline. Showing what was saved on ' + (this.newestSaved() ? this.dateText(this.newestSaved()) : 'this device') + '.');
+    else if (this.list.length && this.pausedUntil > this.now()) {
+      add('is-warn', el('span', {}, pausedText(this.pausedUntil, this.now()) + ' Showing the last saved data.'), el('button', { type: 'button', class: 'u-btn alt sm', id: 'wa-note-settings', onclick: (e) => this.openSettings(e.currentTarget as Element) }, 'Use my own server'));
+    } else if (this.list.length && this.handles().length === 0) {
+      add('', el('span', {}, 'No server is set up, so balances cannot be read yet. Add your own server or check the community servers.'), el('button', { type: 'button', class: 'u-btn alt sm', id: 'wa-note-settings', onclick: (e) => this.openSettings(e.currentTarget as Element) }, 'Set up a server'));
+    } else if (this.list.length && !this.busy) {
+      if (this.usingPublic()) {
+        this.notes.append(publicServiceNotice('wa-free-note', 'Turn off', () => {
+          this.cfg = { ...this.cfg, freeService: false };
+          this.persist();
+          this.renderAll();
+        }));
+      }
+      const errs = [...this.results.values()].filter((v) => v.state === 'error' && v.error);
+      if (errs.length && errs.length === this.list.length) {
+        const k = (errs[0] as AddrView).error as ReadError;
+        add('is-warn', el('span', {}, k.kind === 'timeout' ? 'The server did not answer. ' : k.message + ' '), el('span', {}, 'Showing the last saved data where there is any.'), el('button', { type: 'button', class: 'u-btn alt sm', id: 'wa-retry', onclick: () => void this.refresh(true) }, 'Try again'));
+      }
+    }
+  }
+
+  private newestSaved(): number {
+    let n = 0;
+    for (const v of this.results.values()) if (v.savedAt && v.savedAt > n) n = v.savedAt;
+    return n;
+  }
+
+  private renderBody(): void {
+    const active = document.activeElement as HTMLElement | null;
+    const fk = active && this.body.contains(active) ? active.dataset.fk : undefined;
+    clear(this.body);
+    if (this.items().length === 0) this.body.append(this.emptyState());
+    else if (this.view.kind === 'addr') this.body.append(this.detailView(this.view.address));
+    else this.body.append(this.dashboard());
+    if (fk) this.body.querySelector<HTMLElement>(`[data-fk="${fk}"]`)?.focus({ preventScroll: true });
+  }
+
+  private emptyState(): HTMLElement {
+    return el(
+      'div',
+      { class: 'ap-empty u-card flat' },
+      el('h2', { class: 'wa-h' , tabindex: '-1', 'data-focus': '' }, 'Watch addresses without keys'),
+      el('p', { class: 'u-muted' }, 'Paste any Dogecoin addresses to see their balance and history. No account, no keys. Your list stays in this browser.'),
+      el('div', { class: 'u-row' },
+        el('button', { type: 'button', class: 'u-btn accent', id: 'wa-empty-add', onclick: (e) => this.openAdd(e.currentTarget as Element) }, 'Add addresses'),
+        el('button', { type: 'button', class: 'u-btn alt', id: 'wa-empty-demo', onclick: () => this.startDemo() }, 'Try the demo'),
+        el('button', { type: 'button', class: 'u-btn alt', id: 'wa-empty-import', onclick: () => this.pickImportFile() }, 'Import a list'),
+      ),
+    );
+  }
+
+  /* ---------- dashboard ---------- */
+
+  private summaries(): (AddressSummary | undefined)[] {
+    return this.items().map((i) => this.results.get(i.address)?.summary);
+  }
+
+  private spark(values: readonly bigint[], label: string): HTMLElement {
+    const p = sparkPaths(values, 160, 40, 3);
+    const box = el('span', { class: 'wa-spark', role: 'img', 'aria-label': label });
+    if (p.line) box.innerHTML = `<svg viewBox="0 0 160 40" preserveAspectRatio="none" aria-hidden="true" focusable="false"><path class="a" d="${p.area}"/><path class="l" d="${p.line}"/></svg>`;
+    return box;
+  }
+
+  private series(s: AddressSummary): bigint[] {
+    const end = this.now();
+    return bucketSeries(pointsOf(s), end - SPARK_DAYS * DAY, end, SPARK_BUCKETS);
+  }
+
+  private dashboard(): HTMLElement {
+    const sums = this.summaries();
+    const loaded = sums.filter((s): s is AddressSummary => !!s);
+    const t = totalOf(sums);
+    const rate = this.rateInfo();
+    const anyLoading = [...this.results.values()].some((v) => v.state === 'loading');
+    const net = this.network();
+
+    const totalVals = sumSeries(loaded.map((s) => this.series(s)));
+    const total = el(
+      'section',
+      { class: 'wa-total u-card flat', 'aria-labelledby': 'wa-total-h' },
+      el('p', { class: 'wa-eyebrow', id: 'wa-total-h' }, 'Total balance'),
+      loaded.length === 0 && anyLoading
+        ? el('p', { class: 'wa-big is-wait' }, 'Reading…')
+        : loaded.length === 0
+          ? el('p', { class: 'wa-big is-wait' }, '—')
+          : el('p', { class: 'wa-big', id: 'wa-total' }, formatDoge(t.confirmedKoinu), el('span', { class: 'wa-unit' }, 'DOGE')),
+      loaded.length && rate ? el('p', { class: 'wa-fiat', id: 'wa-total-fiat' }, '≈ ' + this.fiat(t.confirmedKoinu), el('small', {}, ` ${rate.source}`)) : null,
+      t.pendingKoinu !== 0n && loaded.length ? el('p', { class: 'wa-pending', id: 'wa-total-pending' }, el('span', { class: 'wa-tag' }, 'Pending'), `${t.pendingKoinu > 0n ? '+' : '−'}${formatDoge(t.pendingKoinu < 0n ? -t.pendingKoinu : t.pendingKoinu)} DOGE`, rate ? el('small', {}, ' ' + this.fiat(t.pendingKoinu)) : null) : null,
+      loaded.length ? this.spark(totalVals, `Combined balance over the last ${SPARK_DAYS} days`) : null,
+      el('p', { class: 'wa-cap' }, `${this.items().length} ${this.items().length === 1 ? 'address' : 'addresses'}${net ? ' · ' + netLabel(net) : ''}${loaded.length ? ` · last ${SPARK_DAYS} days` : ''}`),
+    );
+
+    const cards = el('ul', { class: 'wa-cards', 'aria-label': 'Addresses' });
+    for (const it of this.items()) cards.append(el('li', {}, this.addressCard(it.address)));
+
+    const left = el('div', { class: 'wa-col' }, total, el('h2', { class: 'wa-h2', tabindex: '-1', 'data-focus': '' }, 'Addresses'), cards);
+    const right = el('div', { class: 'wa-col' }, this.activityCard());
+    return el('div', { class: 'wa-grid' }, left, right);
+  }
+
+  private flag(v: AddrView | undefined): HTMLElement | null {
+    if (!v) return null;
+    if (v.result?.disagreement) {
+      const d = v.result.disagreement;
+      return el(
+        'div',
+        { class: 'wa-flag', role: 'group', 'aria-label': 'Servers report different balances' },
+        el('b', {}, 'Servers report different balances'),
+        el('ul', {}, ...d.readings.map((r) => el('li', {}, el('span', { class: 'wa-mono' }, hostOf(r.server)), ': ', formatDoge(r.confirmedKoinu ?? 0n), ' DOGE'))),
+        el('small', {}, d.maybeBehind ? 'The servers are on different block heights, so one may simply be a block behind. Refresh in a minute.' : 'Showing the first server. Refresh, or check each server in Settings.'),
+      );
+    }
+    if (v.state === 'error' && v.error) {
+      return el('div', { class: 'wa-flag is-err' }, el('span', {}, v.error.kind === 'no-server' ? 'No server is set up.' : v.error.kind === 'timeout' ? 'The server did not answer.' : v.error.message), v.summary && v.savedAt ? el('small', {}, ` Showing the copy saved ${ago(v.savedAt, this.now())}.`) : null);
+    }
+    return null;
+  }
+
+  private addressCard(address: string): HTMLElement {
+    const v = this.results.get(address);
+    const s = v?.summary;
+    const rate = this.rateInfo();
+    const body: (Node | string | null)[] = [];
+    body.push(
+      el('span', { class: 'wa-ac-top' }, el('b', { class: 'wa-ac-name' }, this.nameOf(address)), el('span', { class: 'wa-mono wa-ac-addr' }, shorten(address, 8, 6))),
+    );
+    if (s) {
+      body.push(
+        el('span', { class: 'wa-ac-bal' }, formatDoge(s.confirmedKoinu), el('span', { class: 'wa-unit' }, 'DOGE')),
+        rate ? el('span', { class: 'wa-ac-fiat' }, '≈ ' + this.fiat(s.confirmedKoinu)) : null,
+        s.pendingKoinu !== 0n ? el('span', { class: 'wa-pending' }, el('span', { class: 'wa-tag' }, 'Pending'), `${s.pendingKoinu > 0n ? '+' : '−'}${formatDoge(s.pendingKoinu < 0n ? -s.pendingKoinu : s.pendingKoinu)}`) : null,
+        this.spark(this.series(s), `Balance of ${this.nameOf(address)} over the last ${SPARK_DAYS} days`),
+        el('span', { class: 'wa-ac-last' }, s.lastActivity ? `Last activity ${ago(s.lastActivity, this.now())}` : s.txCount ? 'No confirmed activity yet' : 'No activity yet'),
+      );
+    } else if (v?.state === 'loading') {
+      body.push(el('span', { class: 'wa-skel' }), el('span', { class: 'wa-skel short' }));
+    } else if (v?.state === 'error') {
+      body.push(el('span', { class: 'wa-ac-bal is-wait' }, '—'), el('span', { class: 'wa-ac-last' }, 'No data yet'));
+    } else if (this.handles().length === 0) {
+      body.push(el('span', { class: 'wa-ac-bal is-wait' }, '—'), el('span', { class: 'wa-ac-last' }, 'Needs a server'));
+    } else {
+      body.push(el('span', { class: 'wa-ac-bal is-wait' }, '—'), el('span', { class: 'wa-ac-last' }, 'Not read yet'));
+    }
+    const link = el('a', { class: 'wa-ac-link', href: '#a/' + address, 'data-fk': 'c-' + address, 'aria-label': `${this.nameOf(address)}, open details` }, ...body);
+    const wrap = el('div', { class: 'wa-ac u-card flat' + (v?.state === 'loading' ? ' is-loading' : ''), 'aria-busy': v?.state === 'loading' ? 'true' : 'false' }, link);
+    const flag = this.flag(v);
+    if (flag) wrap.append(flag);
+    return wrap;
+  }
+
+  /* activity */
+
+  private activityCard(): HTMLElement {
+    const all = combinedActivity(this.summaries());
+    const items = all.filter((m) => this.actFilter === 'all' || (this.actFilter === 'received' ? m.direction === 'received' : m.direction !== 'received'));
+    const head = el('div', { class: 'wa-act-head' }, el('h2', { class: 'wa-h2' }, 'Activity'), this.dirFilter(this.actFilter, (d) => { this.actFilter = d; this.actShown = 12; this.renderBody(); }, 'act'));
+    const list = el('ul', { class: 'wa-actlist', 'aria-label': 'Transactions, newest first' });
+    if (items.length === 0) {
+      const anyLoading = [...this.results.values()].some((v) => v.state === 'loading' || v.state === 'idle');
+      list.append(el('li', { class: 'wa-act-empty' }, all.length === 0 ? (anyLoading ? 'Reading transactions…' : this.handles().length === 0 && !this.demo ? 'Transactions appear here once a server is set up.' : 'No transactions yet.') : 'No transactions match this filter.'));
+    }
+    for (const m of items.slice(0, this.actShown)) list.append(this.actRow(m, true));
+    const more = items.length > this.actShown ? el('button', { type: 'button', class: 'u-btn alt sm wa-more', id: 'wa-act-more', onclick: () => { this.actShown += 30; this.renderBody(); } }, `Show more (${items.length - this.actShown} left)`) : null;
+    return el('section', { class: 'wa-actcard u-card flat', 'aria-label': 'Combined activity' }, head, list, more);
+  }
+
+  private dirFilter(cur: Dir, set: (d: Dir) => void, id: string): HTMLElement {
+    const g = el('div', { class: 'wa-seg', role: 'group', 'aria-label': 'Filter by direction' });
+    for (const [v, t] of [['all', 'All'], ['received', 'Received'], ['sent', 'Sent']] as const) {
+      g.append(el('button', { type: 'button', class: 'wa-segbtn', 'aria-pressed': String(cur === v), id: `wa-${id}-${v}`, onclick: () => set(v) }, t));
+    }
+    return g;
+  }
+
+  private explorer(kind: 'tx' | 'address', value: string): string | null {
+    const net = this.network();
+    const tpl = net === 'testnet' ? this.cfg.explorerTestnet : this.cfg.explorer;
+    return tpl ? explorerLink(tpl, kind, value) : null;
+  }
+
+  private copyBtn(text: string, label: string, cls = 'ap-textbtn'): HTMLButtonElement {
+    const b = el('button', { type: 'button', class: cls, 'aria-label': label }, 'Copy');
+    b.addEventListener('click', async () => {
+      const ok = await copyWithFlash(b, text);
+      this.say(ok ? 'Copied to the clipboard.' : 'Could not copy.');
+    });
+    return b;
+  }
+
+  private txCell(m: Movement): HTMLElement {
+    const link = this.explorer('tx', m.txid);
+    return el('span', { class: 'wa-txid' }, el('span', { class: 'wa-mono', title: m.txid }, shorten(m.txid, 8, 6)), this.copyBtn(m.txid, 'Copy transaction id ' + shorten(m.txid, 8, 6)), link ? el('a', { class: 'ap-textbtn', href: link, target: '_blank', rel: 'noopener noreferrer', 'aria-label': 'View transaction ' + shorten(m.txid, 8, 6) + ' in the block explorer' }, 'Explorer ↗') : null);
+  }
+
+  private amountText(m: Movement): { sign: string; text: string } {
+    const abs = m.deltaKoinu < 0n ? -m.deltaKoinu : m.deltaKoinu;
+    return { sign: m.deltaKoinu > 0n ? '+' : m.deltaKoinu < 0n ? '−' : '', text: formatDoge(abs) };
+  }
+
+  private actRow(m: Movement, showAddr: boolean): HTMLElement {
+    const a = this.amountText(m);
+    const cls = m.direction === 'received' ? 'is-in' : m.direction === 'sent' ? 'is-out' : 'is-self';
+    const when = m.time !== undefined ? el('time', { datetime: new Date(m.time).toISOString(), title: new Date(m.time).toISOString() }, this.dateText(m.time)) : el('span', {}, 'Waiting for a block');
+    return el(
+      'li',
+      { class: 'wa-act ' + cls },
+      el('span', { class: 'wa-dir', 'aria-hidden': 'true' }, m.direction === 'received' ? '↓' : m.direction === 'sent' ? '↑' : '⇄'),
+      el('div', { class: 'wa-act-main' },
+        el('div', { class: 'wa-act-top' },
+          el('span', { class: 'wa-act-title' }, el('b', {}, DIRECTION_LABEL[m.direction]), showAddr ? el('a', { class: 'wa-act-who', href: '#a/' + m.address }, this.nameOf(m.address)) : null, m.confirmed ? null : el('span', { class: 'wa-tag' }, 'Pending')),
+          el('span', { class: 'wa-act-amt' }, el('span', { class: 'wa-amt' }, el('span', { class: 'wa-sign' }, a.sign), a.text, el('span', { class: 'wa-unit' }, 'DOGE')), this.rateInfo() ? el('small', {}, this.fiat(m.deltaKoinu < 0n ? -m.deltaKoinu : m.deltaKoinu)) : null),
+        ),
+        el('div', { class: 'wa-act-sub' }, when, el('span', { class: 'wa-dot', 'aria-hidden': 'true' }, '·'), el('span', {}, confirmationsText(m.confirmations)), m.feeKoinu !== undefined && m.direction !== 'received' ? el('span', { class: 'wa-fee' }, `fee ${formatDoge(m.feeKoinu)}`) : null),
+        el('div', { class: 'wa-act-tx' }, this.txCell(m)),
+      ),
+    );
+  }
+
+  /* ---------- address detail ---------- */
+
+  private detailView(address: string): HTMLElement {
+    const v = this.results.get(address);
+    const s = v?.summary;
+    const name = this.nameOf(address);
+    const rate = this.rateInfo();
+    const link = this.explorer('address', address);
+
+    const head = el(
+      'section',
+      { class: 'wa-dhead u-card flat' },
+      el('a', { class: 'wa-back', href: '#', id: 'wa-back', onclick: (e: Event) => { e.preventDefault(); location.hash = ''; if (!location.hash) history.replaceState(null, '', location.pathname + location.search); this.route(); } }, '← All addresses'),
+      el('h2', { class: 'wa-dname', tabindex: '-1', 'data-focus': '' }, this.labelOf(address) || 'Address'),
+      el('p', { class: 'wa-mono wa-daddr', id: 'wa-daddr' }, address),
+      el('div', { class: 'u-row wa-dbtns' },
+        this.copyBtn(address, 'Copy address ' + shorten(address), 'u-btn alt sm'),
+        link ? el('a', { class: 'u-btn alt sm', href: link, target: '_blank', rel: 'noopener noreferrer' }, 'Open in explorer ↗') : null,
+        this.demo ? null : el('button', { type: 'button', class: 'u-btn alt sm', id: 'wa-rename', onclick: (e) => this.openRename(address, e.currentTarget as Element) }, 'Rename'),
+        this.demo ? null : el('button', { type: 'button', class: 'u-btn alt sm', id: 'wa-remove', onclick: (e) => this.openRemove(address, e.currentTarget as Element) }, 'Remove'),
+      ),
+      s
+        ? el('div', { class: 'wa-dbal' },
+            el('p', { class: 'wa-eyebrow' }, 'Balance'),
+            el('p', { class: 'wa-big', id: 'wa-dbal' }, formatDoge(s.confirmedKoinu), el('span', { class: 'wa-unit' }, 'DOGE')),
+            rate ? el('p', { class: 'wa-fiat' }, '≈ ' + this.fiat(s.confirmedKoinu)) : null,
+            s.pendingKoinu !== 0n ? el('p', { class: 'wa-pending' }, el('span', { class: 'wa-tag' }, 'Pending'), `${s.pendingKoinu > 0n ? '+' : '−'}${formatDoge(s.pendingKoinu < 0n ? -s.pendingKoinu : s.pendingKoinu)} DOGE`) : null,
+            this.spark(this.series(s), `Balance of ${name} over the last ${SPARK_DAYS} days`),
+            el('p', { class: 'wa-cap' }, `${s.txCount} transactions${s.lastActivity ? ' · last activity ' + ago(s.lastActivity, this.now()) : ''}`),
+          )
+        : el('p', { class: 'wa-ac-last' }, v?.state === 'loading' ? 'Reading…' : 'No data yet. Refresh to read this address.'),
+      this.flag(v),
+      s && !s.complete ? el('p', { class: 'u-help' }, s.anchored ? `Only the latest ${s.txCount} transactions were read. The balance comes from the server's unspent outputs.` : `Only the latest ${s.txCount} transactions were read, so this balance may be incomplete.`) : null,
+      s && s.movements.some((m) => !m.exact) ? el('p', { class: 'u-help' }, 'Some transactions did not say where their inputs came from, so a spend from this address may be missing.') : null,
+    );
+
+    const qr = el('div', { class: 'wa-qr ap-qr' });
+    qr.innerHTML = qrSvg(address, 'QR code of the address ' + address);
+    const left = el('div', { class: 'wa-col' }, head, el('section', { class: 'wa-qrcard u-card flat' }, el('p', { class: 'wa-eyebrow' }, 'Address QR code'), qr, el('p', { class: 'u-help' }, 'Scan to copy the address into a wallet. This only encodes the address.')));
+    const right = el('div', { class: 'wa-col' }, this.historyCard(address, s));
+    return el('div', { class: 'wa-grid wa-detail' }, left, right);
+  }
+
+  private historyCard(address: string, s: AddressSummary | undefined): HTMLElement {
+    const f = this.dFilter;
+    const all = s?.movements ?? [];
+    const from = f.from ? this.localDayStart(f.from) : undefined;
+    const to = f.to ? this.localDayStart(f.to) + DAY - 1 : undefined;
+    const rows = all.filter((m) => {
+      if (f.dir === 'received' && m.direction !== 'received') return false;
+      if (f.dir === 'sent' && m.direction === 'received') return false;
+      if (m.time === undefined) return to === undefined || to >= this.now();
+      if (from !== undefined && m.time < from) return false;
+      if (to !== undefined && m.time > to) return false;
+      return true;
+    });
+    const fromIn = el('input', { type: 'date', id: 'wa-f-from', class: 'wa-date', 'aria-label': 'From date', value: f.from });
+    const toIn = el('input', { type: 'date', id: 'wa-f-to', class: 'wa-date', 'aria-label': 'To date', value: f.to });
+    fromIn.addEventListener('change', () => { this.dFilter.from = fromIn.value; this.dShown = 40; this.renderBody(); });
+    toIn.addEventListener('change', () => { this.dFilter.to = toIn.value; this.dShown = 40; this.renderBody(); });
+    const filters = el('div', { class: 'wa-filters' },
+      this.dirFilter(f.dir, (d) => { this.dFilter.dir = d; this.dShown = 40; this.renderBody(); }, 'd'),
+      el('label', { class: 'wa-flab', for: 'wa-f-from' }, 'From', fromIn),
+      el('label', { class: 'wa-flab', for: 'wa-f-to' }, 'To', toIn),
+      f.from || f.to || f.dir !== 'all' ? el('button', { type: 'button', class: 'ap-textbtn', id: 'wa-f-clear', onclick: () => { this.dFilter = { dir: 'all', from: '', to: '' }; this.renderBody(); } }, 'Clear filters') : null,
+    );
+    const table = el('table', { class: 'wa-table', id: 'wa-history' },
+      el('caption', { class: 'ap-offscreen' }, 'Transactions of this address with the balance after each one'),
+      el('thead', {}, el('tr', {}, ...['Date', 'Direction', 'Amount', 'Balance after', 'Confirmations', 'Transaction'].map((h, i) => el('th', { scope: 'col', class: i === 2 || i === 3 ? 'num' : '' }, h)))),
+    );
+    const tb = el('tbody');
+    for (const m of rows.slice(0, this.dShown)) {
+      const a = this.amountText(m);
+      const cls = m.direction === 'received' ? 'is-in' : m.direction === 'sent' ? 'is-out' : 'is-self';
+      tb.append(el('tr', { class: cls },
+        el('td', { 'data-label': 'Date' }, m.time !== undefined ? el('time', { datetime: new Date(m.time).toISOString(), title: new Date(m.time).toISOString() }, this.dateText(m.time)) : 'Waiting for a block'),
+        el('td', { 'data-label': 'Direction' }, el('span', { class: 'wa-dirtxt' }, DIRECTION_LABEL[m.direction]), m.feeKoinu !== undefined && m.direction !== 'received' ? el('small', { class: 'wa-fee' }, ` fee ${formatDoge(m.feeKoinu)}`) : null),
+        el('td', { class: 'num wa-amt', 'data-label': 'Amount' }, el('span', { class: 'wa-amtv' }, a.sign + a.text), this.rateInfo() ? el('small', { class: 'wa-sub' }, this.fiat(m.deltaKoinu < 0n ? -m.deltaKoinu : m.deltaKoinu)) : null),
+        el('td', { class: 'num', 'data-label': 'Balance after' }, formatDoge(m.runningKoinu)),
+        el('td', { 'data-label': 'Confirmations' }, m.confirmations <= 0 ? 'Pending' : m.confirmations >= 100 ? '100+' : String(m.confirmations)),
+        el('td', { 'data-label': 'Transaction' }, this.txCell(m)),
+      ));
+    }
+    table.append(tb);
+    const empty = rows.length === 0 ? el('p', { class: 'wa-act-empty' }, !s ? 'No history loaded yet.' : all.length === 0 ? 'No transactions yet.' : 'No transactions match these filters.') : null;
+    const more = rows.length > this.dShown ? el('button', { type: 'button', class: 'u-btn alt sm wa-more', id: 'wa-d-more', onclick: () => { this.dShown += 60; this.renderBody(); } }, `Show more (${rows.length - this.dShown} left)`) : null;
+    return el('section', { class: 'wa-hist u-card flat', 'aria-label': 'History' },
+      el('div', { class: 'wa-act-head' }, el('h2', { class: 'wa-h2' }, 'History'), el('span', { class: 'wa-count', 'aria-live': 'polite' }, s ? `${rows.length} of ${all.length}` : '')),
+      filters,
+      rows.length ? el('div', { class: 'wa-tablewrap' }, table) : empty,
+      more,
+      address && s && all.length ? el('p', { class: 'u-help' }, 'Balance after is the confirmed running balance; pending transactions are added on top.') : null,
+    );
+  }
+
+  private localDayStart(ymd: string): number {
+    const [y, m, d] = ymd.split('-').map(Number) as [number, number, number];
+    return this.deps.tzOffsetMin ? Date.UTC(y, m - 1, d) - this.tz() * 60_000 : new Date(y, m - 1, d).getTime();
+  }
+
+  /* ---------- demo ---------- */
+
+  startDemo(): void {
+    if (this.demo) return;
+    this.demo = true;
+    this.demoNow = this.now();
+    const a = new DemoSource(this.demoNow, 'Simulated server A');
+    const b = new DemoSource(this.demoNow, 'Simulated server B', DEMO_ITEMS[2].address);
+    this.demoHandles = [
+      { url: 'https://simulated-a.example', network: 'testnet', source: a },
+      { url: 'https://simulated-b.example', network: 'testnet', source: b },
+    ];
+    this.results = new Map();
+    this.view = { kind: 'dash' };
+    this.actFilter = 'all';
+    this.actShown = 12;
+    this.lastRefresh = 0;
+    if (location.hash.startsWith('#a/')) history.replaceState(null, '', location.pathname + location.search);
+    this.renderAll();
+    void this.refresh(false);
+  }
+
+  leaveDemo(): void {
+    if (!this.demo) return;
+    this.demo = false;
+    this.demoHandles = [];
+    this.cfg = this.deps.store.loadConfig();
+    this.app.dataset.theme = this.cfg.theme;
+    this.deps.onTheme?.(this.cfg.theme);
+    this.results = new Map();
+    for (const [a, c] of this.cache) this.results.set(a, { state: 'idle', summary: c.summary, savedAt: c.savedAt, fromCache: true });
+    this.view = { kind: 'dash' };
+    this.lastRefresh = 0;
+    if (location.hash.startsWith('#a/')) history.replaceState(null, '', location.pathname + location.search);
+    this.renderAll();
+    if (this.list.length) void this.refresh(false);
+  }
+
+  /* ---------- add addresses ---------- */
+
+  private pickImportFile(): void {
+    const input = el('input', { type: 'file', accept: 'application/json,.json', class: 'ap-offscreen', tabindex: '-1', 'aria-hidden': 'true' });
+    input.addEventListener('change', async () => {
+      const f = input.files?.[0];
+      input.remove();
+      if (!f) return;
+      if (f.size > 1_000_000) return this.showNotice('That file is too large to be a list.', true);
+      const r = parseListJson(await f.text(), this.list, this.network());
+      if (!r.ok) return this.showNotice(r.reason, true);
+      this.addItems(r.items);
+      this.showNotice(`Added ${r.items.length} ${r.items.length === 1 ? 'address' : 'addresses'} from the file.`, false);
+    });
+    document.body.append(input);
+    input.click();
+  }
+
+  private showNotice(text: string, bad: boolean): void {
+    this.notice = text;
+    this.say(text);
+    const n = el('div', { class: 'ap-notice ' + (bad ? 'is-warn' : 'is-ok'), role: 'status' }, text);
+    this.notes.prepend(n);
+    window.setTimeout(() => n.remove(), 6000);
+  }
+
+  private addItems(items: readonly { address: string; label: string }[]): void {
+    if (this.demo) this.leaveDemo();
+    const now = this.now();
+    for (const i of items) if (!this.list.some((x) => x.address === i.address)) this.list.push({ address: i.address, label: i.label, addedAt: now });
+    this.deps.store.saveList(this.list);
+    this.view = { kind: 'dash' };
+    this.renderAll();
+    void this.refresh(false);
+  }
+
+  openAdd(opener: Element): void {
+    if (this.demo) this.leaveDemo();
+    const m = this.addModal;
+    clear(m.body);
+    clear(m.foot);
+    const labels = new Map<string, string>();
+    const ta = el('textarea', { id: 'wa-add-text', rows: '5', spellcheck: 'false', autocomplete: 'off', autocapitalize: 'off', 'aria-describedby': 'wa-add-help wa-add-preview' });
+    ta.setAttribute('placeholder', 'One address per line. Add a name after it if you like:\nD5bdvz9Ma1E1UPHSjccCJXfLraKiFUwHbT Savings');
+    const preview = el('div', { id: 'wa-add-preview', class: 'wa-preview', role: 'status', 'aria-live': 'polite' });
+    const addBtn = el('button', { type: 'button', class: 'u-btn accent', id: 'wa-add-go', disabled: true }, 'Add addresses');
+    const render = () => {
+      const r = parseAddressList(ta.value, this.list, this.network());
+      clear(preview);
+      if (r.hasSecret) {
+        ta.value = '';
+        preview.append(el('p', { class: 'u-bad' }, 'That looks like a private key or recovery phrase, so it was cleared. Only paste addresses here.'));
+        addBtn.disabled = true;
+        addBtn.textContent = 'Add addresses';
+        return;
+      }
+      if (r.lines.length === 0) {
+        addBtn.disabled = true;
+        addBtn.textContent = 'Add addresses';
+        return;
+      }
+      const ul = el('ul', { class: 'wa-plist' });
+      for (const l of r.lines) {
+        const good = l.status === 'ok';
+        const li = el('li', { class: good ? 'is-ok' : 'is-bad' });
+        if (good) {
+          const inp = el('input', { type: 'text', class: 'wa-plabel', maxlength: '60', placeholder: 'Name (optional)', 'aria-label': 'Name for ' + shorten(l.address), value: labels.get(l.address) ?? l.label });
+          if (!labels.has(l.address)) labels.set(l.address, l.label);
+          inp.addEventListener('input', () => labels.set(l.address, inp.value));
+          li.append(el('span', { class: 'u-ok wa-paddr' }, el('span', { class: 'wa-mono' }, shorten(l.address, 10, 8)), el('small', {}, ' ' + netLabel(l.network ?? ''))), inp);
+        } else {
+          li.append(el('span', { class: 'u-bad wa-paddr' }, el('span', { class: 'wa-mono' }, l.address ? shorten(l.address, 10, 8) : `Line ${l.line}`)), el('small', { class: 'wa-pmsg' }, l.message));
+        }
+        ul.append(li);
+      }
+      preview.append(ul);
+      if (r.mixed) preview.append(el('p', { class: 'u-bad' }, 'Main network and test network addresses cannot be mixed in one list.'));
+      if (r.tooMany) preview.append(el('p', { class: 'u-bad' }, 'A list holds up to 50 addresses.'));
+      const n = r.fresh.length;
+      addBtn.disabled = !r.canAdd;
+      addBtn.textContent = n > 1 ? `Add ${n} addresses` : 'Add address';
+      if (r.canAdd && r.network) preview.append(el('p', { class: 'u-help' }, `${n} valid ${n === 1 ? 'address' : 'addresses'} on the ${netLabel(r.network)}.`));
+    };
+    ta.addEventListener('input', render);
+    addBtn.addEventListener('click', () => {
+      const r = parseAddressList(ta.value, this.list, this.network());
+      if (!r.canAdd) return;
+      const items = r.fresh.map((l) => ({ address: l.address, label: (labels.get(l.address) ?? l.label).trim().slice(0, 60) }));
+      m.close();
+      this.addItems(items);
+      this.say(`Added ${items.length} ${items.length === 1 ? 'address' : 'addresses'}.`);
+    });
+    m.body.append(
+      el('label', { for: 'wa-add-text' }, 'Dogecoin addresses'),
+      ta,
+      el('p', { class: 'u-help', id: 'wa-add-help' }, 'Paste one or many. Watch-only: no private keys or recovery phrases are needed or accepted.'),
+      preview,
+      el('div', { class: 'u-row wa-import-row' }, el('button', { type: 'button', class: 'u-btn alt sm', id: 'wa-import', onclick: () => { m.close(); this.pickImportFile(); } }, 'Import a list file')),
+    );
+    m.foot.append(el('button', { type: 'button', class: 'u-btn alt', onclick: () => m.close() }, 'Cancel'), addBtn);
+    m.open(opener);
+    ta.focus();
+  }
+
+  private openRename(address: string, opener: Element): void {
+    const m = this.confirmModal;
+    clear(m.body);
+    clear(m.foot);
+    m.head.querySelector('h3')!.textContent = 'Rename address';
+    const inp = el('input', { type: 'text', id: 'wa-rename-in', maxlength: '60', autocomplete: 'off', value: this.labelOf(address) });
+    const save = () => {
+      const item = this.list.find((i) => i.address === address);
+      if (item) item.label = inp.value.replace(/\s+/g, ' ').trim().slice(0, 60);
+      this.deps.store.saveList(this.list);
+      m.close();
+      this.renderAll();
+    };
+    inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') save(); });
+    m.body.append(el('label', { for: 'wa-rename-in' }, 'Name'), inp);
+    m.foot.append(el('button', { type: 'button', class: 'u-btn alt', onclick: () => m.close() }, 'Cancel'), el('button', { type: 'button', class: 'u-btn', id: 'wa-rename-go', onclick: save }, 'Save'));
+    m.open(opener);
+    inp.select();
+  }
+
+  private openRemove(address: string, opener: Element): void {
+    this.ask('Remove this address?', `${this.nameOf(address)} stops being watched and its saved history is deleted from this browser. The address itself is not affected.`, 'Remove', opener, () => {
+      this.list = this.list.filter((i) => i.address !== address);
+      this.cache.delete(address);
+      this.results.delete(address);
+      this.deps.store.saveList(this.list);
+      this.deps.store.saveCache(this.cache);
+      location.hash = '';
+      history.replaceState(null, '', location.pathname + location.search);
+      this.view = { kind: 'dash' };
+      this.renderAll();
+      this.say('Address removed.');
+    });
+  }
+
+  private ask(title: string, text: string, yes: string, opener: Element, go: () => void): void {
+    const m = this.confirmModal;
+    clear(m.body);
+    clear(m.foot);
+    m.head.querySelector('h3')!.textContent = title;
+    m.body.append(el('p', {}, text));
+    m.foot.append(
+      el('button', { type: 'button', class: 'u-btn alt', onclick: () => m.close() }, 'Cancel'),
+      el('button', { type: 'button', class: 'u-btn', id: 'wa-confirm-yes', onclick: () => { m.close(); go(); } }, yes),
+    );
+    m.open(opener);
+  }
+
+  /* ---------- export ---------- */
+
+  private exportSources(scope: string): ExportSource[] {
+    const net = this.network() ?? 'mainnet';
+    return this.items()
+      .filter((i) => scope === 'all' || i.address === scope)
+      .map((i) => ({ address: i.address, label: i.label, network: net + (this.demo ? ' (simulated demo)' : ''), movements: this.results.get(i.address)?.summary?.movements ?? [] }));
+  }
+
+  openExport(opener: Element): void {
+    const m = this.exportModal;
+    clear(m.body);
+    clear(m.foot);
+    const now = this.now();
+    const scope = el('select', { id: 'wa-x-scope', 'aria-label': 'Addresses to include' }, el('option', { value: 'all' }, 'All addresses'), ...this.items().map((i) => el('option', { value: i.address }, this.nameOf(i.address))));
+    const from = el('input', { type: 'date', id: 'wa-x-from', class: 'wa-date', 'aria-label': 'From date' });
+    const to = el('input', { type: 'date', id: 'wa-x-to', class: 'wa-date', 'aria-label': 'To date' });
+    const count = el('p', { class: 'wa-xcount', id: 'wa-x-count', role: 'status', 'aria-live': 'polite' });
+    const rateNote = el('p', { class: 'u-help', id: 'wa-x-rate' });
+    const cut = el('p', { class: 'u-help' });
+    const go = el('button', { type: 'button', class: 'u-btn accent', id: 'wa-x-go' }, 'Download CSV');
+    const ymd = (ms: number) => new Date(ms + this.tz() * 60_000).toISOString().slice(0, 10);
+    const range = () => ({ from: from.value ? this.localDayStart(from.value) : undefined, to: to.value ? this.localDayStart(to.value) + DAY - 1 : undefined });
+    const rate = (): ExportRate | undefined => {
+      const r = this.rateInfo();
+      return r && isFiat(r.currency) ? { currency: r.currency, priceE8: r.priceE8, source: r.source } : undefined;
+    };
+    const update = () => {
+      const r = range();
+      const sources = this.exportSources(scope.value);
+      const n = selectRecords(sources, { ...(r.from !== undefined ? { from: r.from } : {}), ...(r.to !== undefined ? { to: r.to } : {}), now }).length;
+      count.textContent = n === 0 ? 'No transactions in this range.' : `${n} ${n === 1 ? 'transaction' : 'transactions'} in this range.`;
+      go.disabled = n === 0;
+      cut.textContent = sources.some((s) => { const sm = this.results.get(s.address)?.summary; return sm && !sm.complete; }) ? 'Some addresses have more history than was read (the latest 500 transactions), so older ones are not in the file.' : '';
+    };
+    const chip = (text: string, id: string, f: () => [string, string]) => el('button', { type: 'button', class: 'u-btn alt sm wa-chipbtn', id, onclick: () => { const [a, b] = f(); from.value = a; to.value = b; update(); } }, text);
+    const year = new Date(now + this.tz() * 60_000).getUTCFullYear();
+    const quick = el('div', { class: 'wa-quick' },
+      chip('This year', 'wa-x-thisyear', () => [`${year}-01-01`, ymd(now)]),
+      chip('Last year', 'wa-x-lastyear', () => [`${year - 1}-01-01`, `${year - 1}-12-31`]),
+      chip('Last 30 days', 'wa-x-30', () => [ymd(now - 30 * DAY), ymd(now)]),
+      chip('All time', 'wa-x-all', () => ['', '']),
+    );
+    const r0 = rate();
+    rateNote.textContent = r0
+      ? `Values in ${r0.currency} use today's rate (${CURRENCY_SYMBOL[r0.currency as keyof typeof CURRENCY_SYMBOL]}${formatScaled(r0.priceE8, 8, 2)} per DOGE, ${r0.source.toLowerCase()}) and are labelled "at export-time rate" in the file, because past prices are not available here.`
+      : 'The file has amounts in DOGE. Choose a currency in Settings to add a value column at the export-time rate.';
+    scope.addEventListener('change', update);
+    from.addEventListener('change', update);
+    to.addEventListener('change', update);
+    go.addEventListener('click', () => {
+      const r = range();
+      const rt = rate();
+      const csv = toCsv(this.exportSources(scope.value), { ...(r.from !== undefined ? { from: r.from } : {}), ...(r.to !== undefined ? { to: r.to } : {}), now, tzOffsetMin: this.tz(), ...(rt ? { rate: rt } : {}) });
+      downloadText(exportFileName(r.from, r.to, now), csv);
+      m.body.querySelector('#wa-x-done')?.remove();
+      m.body.append(el('p', { class: 'u-ok', id: 'wa-x-done', role: 'status' }, 'File downloaded.'));
+      this.say('The CSV file was downloaded.');
+    });
+    m.body.append(
+      el('label', { for: 'wa-x-scope' }, 'Addresses'),
+      scope,
+      el('div', { class: 'wa-xdates' }, el('div', {}, el('label', { for: 'wa-x-from' }, 'From'), from), el('div', {}, el('label', { for: 'wa-x-to' }, 'To'), to)),
+      quick,
+      count,
+      el('p', { class: 'u-help' }, 'One row per transaction and address: date and time (UTC and local), address, name, direction, amount, fee where the server reports it, running balance, confirmations and transaction id. Leave the dates empty for everything.'),
+      rateNote,
+      cut,
+    );
+    m.foot.append(el('button', { type: 'button', class: 'u-btn alt', onclick: () => m.close() }, 'Close'), go);
+    update();
+    m.open(opener);
+  }
+
+  /* ---------- settings ---------- */
+
+  openSettings(opener: Element): void {
+    const m = this.settings;
+    clear(m.body);
+    clear(m.foot);
+    const demo = this.demo;
+    const group = (title: string, ...kids: (Node | null)[]) => el('div', { class: 'ap-sgroup' }, el('h4', {}, title), ...kids);
+
+    // Servers
+    const srvList = el('ul', { class: 'wa-srvlist', id: 'wa-srvlist' });
+    const drawServers = () => {
+      clear(srvList);
+      if (demo) {
+        srvList.append(el('li', { class: 'u-help' }, 'The demo uses two simulated servers.'));
+        return;
+      }
+      if (this.cfg.servers.length === 0) srvList.append(el('li', { class: 'u-help' }, 'No server yet. Without one, saved data is shown and nothing new is read.'));
+      for (const s of this.cfg.servers) {
+        srvList.append(el('li', { class: 'u-set' }, el('div', {}, el('b', { class: 'wa-mono' }, hostOf(s.url)), el('small', {}, netLabel(s.network))),
+          el('button', { type: 'button', class: 'u-btn alt sm', 'aria-label': 'Remove server ' + hostOf(s.url), onclick: () => { this.cfg = { ...this.cfg, servers: this.cfg.servers.filter((x) => x !== s) }; this.persist(); drawServers(); this.renderAll(); } }, 'Remove')));
+      }
+    };
+    const srvIn = el('input', { type: 'text', id: 'wa-s-server', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', placeholder: 'https://your-server.example.com', disabled: demo });
+    const srvState = el('p', { class: 'u-help', id: 'wa-s-server-state', role: 'status', 'aria-live': 'polite' });
+    const comm = el('div', { id: 'wa-comm' });
+    const useServer = async (url: string): Promise<boolean> => {
+      const v = validateServerUrl(url);
+      clear(srvState);
+      if (!v.ok) { srvState.append(el('span', { class: 'u-bad' }, v.reason)); return false; }
+      if (this.cfg.servers.some((s) => s.url === v.url)) { srvState.append(el('span', { class: 'u-ok' }, 'Already in your list.')); return true; }
+      if (this.cfg.servers.length >= MAX_SERVERS) { srvState.append(el('span', { class: 'u-bad' }, `You can use up to ${MAX_SERVERS} servers.`)); return false; }
+      srvState.append('Checking…');
+      const r = await checkServer(this.makeSource(v.url));
+      clear(srvState);
+      if (!r.ok) { srvState.append(el('span', { class: 'u-bad' }, r.reason)); return false; }
+      const net = this.network();
+      if (net && r.network !== net) { srvState.append(el('span', { class: 'u-bad' }, serverFailure('WRONG_NETWORK', r.network, net))); return false; }
+      this.cfg = { ...this.cfg, servers: [...this.cfg.servers, { url: v.url, network: r.network }] };
+      this.persist();
+      srvState.append(el('span', { class: 'u-ok' }, `Connected. This is a ${netLabel(r.network)} server.`));
+      srvIn.value = '';
+      drawServers();
+      this.renderAll();
+      void this.refresh(false);
+      return true;
+    };
+    srvIn.addEventListener('keydown', (e) => { if (e.key === 'Enter') void useServer(srvIn.value); });
+    const commBtn = el('button', { type: 'button', class: 'u-btn alt sm', id: 'wa-s-community', disabled: demo, onclick: () => {
+      const net = this.network();
+      renderCommunityRows(comm, COMMUNITY_SERVERS.filter((x) => !net || x.network === net), async (c) => {
+        const r = await checkServer(this.makeSource(c.url));
+        return r.ok ? (r.network === c.network ? { ok: true } : { ok: false, reason: serverFailure('WRONG_NETWORK', r.network, c.network) }) : r;
+      }, (c) => void useServer(c.url));
+    } }, 'Check community servers');
+    drawServers();
+    const freeHost = el('div', { id: 'wa-free' });
+    const drawFree = () => {
+      clear(freeHost);
+      if (demo) return;
+      const net = this.network();
+      if (net === 'testnet') {
+        freeHost.append(el('p', { class: 'u-help', id: 'wa-free-none' }, 'There is no free public service for the test network. Add your own server.'));
+        return;
+      }
+      const inUse = this.usingPublic() || this.cfg.servers.some((x) => isPublicService(x.url));
+      freeHost.append(publicServiceRow({
+        id: 'wa-s-free',
+        inUse,
+        probe: this.list.length > 0,
+        check: async () => {
+          const r = await checkServer(this.publicSource() as unknown as ChainSource);
+          return r.ok ? { ok: true } : r;
+        },
+        use: () => {
+          const own = this.cfg.servers.some((x) => x.network === 'mainnet');
+          // With a server of your own, the free service becomes a second server, so disagreements show.
+          this.cfg = own && this.cfg.servers.length < MAX_SERVERS ? { ...this.cfg, freeService: true, servers: [...this.cfg.servers, { url: PUBLIC_SERVICE_URL, network: 'mainnet' }] } : { ...this.cfg, freeService: true };
+          this.persist();
+          drawFree();
+          drawServers();
+          this.renderAll();
+          void this.refresh(false);
+        },
+        stop: () => {
+          this.cfg = { ...this.cfg, freeService: false, servers: this.cfg.servers.filter((x) => !isPublicService(x.url)) };
+          this.persist();
+          drawFree();
+          drawServers();
+          this.renderAll();
+        },
+        budget: () => budgetLine(this.publicSource().budget().blockcypher, this.now()),
+      }));
+    };
+    drawFree();
+
+    // Currency and rate
+    const rateWrap = el('div', { id: 'wa-s-rate' });
+    const curSel = el('select', { id: 'wa-s-cur', 'aria-label': 'Currency', disabled: demo });
+    for (const c of ['DOGE', ...FIAT_CURRENCIES] as Currency[]) curSel.append(el('option', { value: c, selected: c === (demo ? 'USD' : this.cfg.currency) }, CURRENCY_LABEL[c]));
+    const drawRate = () => {
+      clear(rateWrap);
+      const c = this.cfg.currency;
+      if (demo) { rateWrap.append(el('p', { class: 'u-help' }, 'The demo shows US dollars at a fixed simulated rate of 1 DOGE = $0.08.')); return; }
+      if (!isFiat(c)) { rateWrap.append(el('p', { class: 'u-help' }, 'DOGE only: no exchange rate is asked for.')); return; }
+      const r = this.rateInfo();
+      const mv = this.cfg.manualRates[c];
+      rateWrap.append(...rateControls({
+        id: 'wa-s',
+        currency: c,
+        line: r ? `1 DOGE = ${CURRENCY_SYMBOL[c]}${formatScaled(r.priceE8, 8, 2)} · ${r.source}` : 'No live rate yet.',
+        manualText: mv ? formatScaled(BigInt(mv), 8, 2) : '',
+        refresh: async () => {
+          const ok = this.feed.canRefresh() ? await this.feed.refresh() : null;
+          if (ok) this.deps.store.saveRates(this.feed.all());
+          this.renderAll();
+          drawRate();
+          return ok;
+        },
+        setManual: (p) => {
+          const rest = { ...this.cfg.manualRates };
+          if (p === null) delete rest[c];
+          else rest[c] = p;
+          this.cfg = { ...this.cfg, manualRates: rest };
+          this.persist();
+          this.renderAll();
+          drawRate();
+        },
+        source: 'Live rates come from CoinGecko, which learns your browser asked for a price (not which addresses you watch).',
+      }));
+    };
+    this.settingsRate = drawRate;
+    curSel.addEventListener('change', () => {
+      this.cfg = { ...this.cfg, currency: curSel.value as Currency };
+      this.persist();
+      drawRate();
+      this.renderAll();
+      void this.refreshRate();
+    });
+    drawRate();
+
+    // Explorer
+    const exIn = el('input', { type: 'text', id: 'wa-s-explorer', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', placeholder: DEFAULT_EXPLORER, value: this.cfg.explorer });
+    const exState = el('p', { class: 'u-help', id: 'wa-s-explorer-state', role: 'status', 'aria-live': 'polite' });
+    exIn.addEventListener('input', () => {
+      clear(exState);
+      const v = validateExplorer(exIn.value);
+      if (!v.ok) { exState.append(el('span', { class: 'u-bad' }, v.reason + ' The old link stays in use.')); return; }
+      this.cfg = { ...this.cfg, explorer: v.url };
+      this.persist();
+      exState.append(el('span', { class: 'u-ok' }, 'Saved'));
+      this.renderAll();
+    });
+    const exTest = el('input', { type: 'text', id: 'wa-s-explorer-test', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', placeholder: 'Optional, e.g. https://testnet-explorer.example/tx/{txid}', value: this.cfg.explorerTestnet });
+    const exTestState = el('p', { class: 'u-help', role: 'status', 'aria-live': 'polite' });
+    exTest.addEventListener('input', () => {
+      clear(exTestState);
+      const t = exTest.value.trim();
+      if (t === '') { this.cfg = { ...this.cfg, explorerTestnet: '' }; this.persist(); this.renderAll(); return; }
+      const v = validateExplorer(t);
+      if (!v.ok) { exTestState.append(el('span', { class: 'u-bad' }, v.reason)); return; }
+      this.cfg = { ...this.cfg, explorerTestnet: v.url };
+      this.persist();
+      exTestState.append(el('span', { class: 'u-ok' }, 'Saved'));
+      this.renderAll();
+    });
+
+    // Interval and theme
+    const intSel = el('select', { id: 'wa-s-interval', 'aria-label': 'Refresh interval' });
+    for (const s of INTERVALS) intSel.append(el('option', { value: String(s), selected: s === this.cfg.intervalSec }, s === 0 ? 'Only when I press Refresh' : s === 60 ? 'Every minute' : `Every ${s / 60} minutes`));
+    intSel.addEventListener('change', () => { this.cfg = { ...this.cfg, intervalSec: Number(intSel.value) as IntervalSec }; this.persist(); });
+    const theme = el('input', { type: 'checkbox', class: 'u-switch', id: 'wa-s-dark', role: 'switch', 'aria-labelledby': 'wa-s-dark-l' });
+    theme.checked = this.cfg.theme === 'dark';
+    theme.addEventListener('change', () => {
+      this.cfg = { ...this.cfg, theme: theme.checked ? 'dark' : 'light' };
+      this.persist();
+      this.app.dataset.theme = this.cfg.theme;
+      this.deps.onTheme?.(this.cfg.theme);
+    });
+
+    // List and erase
+    const listState = el('p', { class: 'u-help', role: 'status', 'aria-live': 'polite' });
+    const eraseState = el('p', { class: 'u-help', id: 'wa-s-erase-state', role: 'status', 'aria-live': 'polite' });
+
+    m.body.append(
+      group('Servers',
+        el('p', { class: 'u-help wa-first' }, 'A server reads the chain for you. On the main network the free public service is used until you add your own. With two servers, Watch shows both when they disagree.'),
+        freeHost,
+        srvList,
+        el('label', { for: 'wa-s-server' }, 'Your server'),
+        el('div', { class: 'u-row ap-nowrap' }, srvIn, el('button', { type: 'button', class: 'u-btn sm', id: 'wa-s-add', disabled: demo, onclick: () => void useServer(srvIn.value) }, 'Check and use')),
+        srvState,
+        el('div', { class: 'u-row' }, commBtn),
+        comm,
+      ),
+      group('Currency', el('label', { for: 'wa-s-cur' }, 'Show values in'), curSel, rateWrap),
+      group('Block explorer',
+        el('label', { for: 'wa-s-explorer' }, 'Link for main network transactions and addresses'),
+        exIn,
+        exState,
+        el('p', { class: 'u-help' }, 'A site address such as https://dogechain.com/ works. For another layout use {txid} and {address}, for example https://example.org/tx/{txid}.'),
+        el('label', { for: 'wa-s-explorer-test' }, 'Test network explorer (optional)'),
+        exTest,
+        exTestState,
+      ),
+      group('Refresh and appearance',
+        el('div', { class: 'u-set' }, el('div', {}, el('b', {}, 'Refresh while this tab is open'), el('small', {}, 'Paused when the tab is hidden')), intSel),
+        el('div', { class: 'u-set' }, el('div', { id: 'wa-s-dark-l' }, el('b', {}, 'Dark theme'), el('small', {}, 'Easier on the eyes at night')), theme),
+      ),
+      group('Your list',
+        el('p', { class: 'u-help wa-first' }, 'Save your addresses and names as a small file, or load one. The file holds addresses only.'),
+        el('div', { class: 'u-row' },
+          el('button', { type: 'button', class: 'u-btn alt sm', id: 'wa-s-export-list', disabled: demo || this.list.length === 0, onclick: () => { downloadText('dogejs-watch-list.json', exportListJson(this.list, this.network(), this.now()), 'application/json'); clear(listState); listState.append(el('span', { class: 'u-ok' }, 'List downloaded.')); } }, 'Export list (JSON)'),
+          el('button', { type: 'button', class: 'u-btn alt sm', id: 'wa-s-import-list', disabled: demo, onclick: () => { m.close(); this.pickImportFile(); } }, 'Import list'),
+        ),
+        listState,
+      ),
+      group('Erase',
+        el('p', { class: 'u-help wa-first' }, 'Removes your list, names, settings, saved history and saved rates from this browser. Nothing is kept anywhere else.'),
+        el('div', { class: 'u-row' }, el('button', { type: 'button', class: 'u-btn alt sm', id: 'wa-s-erase', disabled: demo, onclick: (e) => {
+          this.ask('Erase everything?', 'This deletes the list, settings and saved data of this page from this browser. Export your list first if you want to keep it.', 'Erase everything', e.currentTarget as Element, () => this.eraseAll(eraseState)); } }, 'Erase everything stored by this page')),
+        eraseState,
+      ),
+    );
+    if (demo) m.body.prepend(el('p', { class: 'ap-notice', role: 'note' }, 'Demo: changes here are not saved.'));
+    m.foot.append(el('button', { type: 'button', class: 'u-btn sm', id: 'wa-s-done', onclick: () => m.close() }, 'Done'));
+    m.dialog.addEventListener('close', () => { this.settingsRate = undefined; }, { once: true });
+    m.open(opener);
+  }
+
+  private eraseAll(note: HTMLElement): void {
+    const ok = this.deps.store.eraseAll();
+    this.list = [];
+    this.cache = new Map();
+    this.results = new Map();
+    this.cfg = { ...DEFAULT_CONFIG, servers: [], manualRates: {} };
+    this.handleCache.clear();
+    this.feed = new RateFeed(this.deps.fetchFn, this.deps.now);
+    this.lastRefresh = 0;
+    this.view = { kind: 'dash' };
+    history.replaceState(null, '', location.pathname + location.search);
+    this.deps.onTheme?.('light');
+    this.renderAll();
+    this.settings.close();
+    this.showNotice(ok ? 'Everything this page stored was erased from this browser.' : 'The page was reset, but this browser would not let it delete some saved data. Clear site data in your browser settings.', !ok);
+    void note;
+  }
+
+  /** For tests and the page's debug hook. */
+  get isDemo(): boolean {
+    return this.demo;
+  }
+  get lastNotice(): string {
+    return this.notice;
+  }
+}
+
