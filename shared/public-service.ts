@@ -49,12 +49,18 @@ export interface PublicServiceTestHooks {
   now?: () => number;
 }
 
+/** Optional tuning for one page's backend (added for Shop 0.3; every field optional, defaults unchanged). */
+export interface PublicServiceTuning {
+  /** How long identical BlockCypher reads are answered from memory (ms). Default: the backend's 20000. */
+  cacheMs?: number;
+}
+
 /** The backend for the free public service, with its budgets kept in `storage`. */
-export function makePublicService(storage: StorageLike | null, hooks: PublicServiceTestHooks = {}): PublicServiceBackend {
+export function makePublicService(storage: StorageLike | null, hooks: PublicServiceTestHooks = {}, tuning: PublicServiceTuning = {}): PublicServiceBackend {
   const bcStore = budgetStore(storage, BUDGET_KEYS.blockcypher);
   const chStore = budgetStore(storage, BUDGET_KEYS.blockchair);
   return new PublicServiceBackend({
-    blockcypher: { timeoutMs: 12_000, ...(bcStore ? { budgetStore: bcStore } : {}), ...(hooks.blockcypherUrl ? { baseUrl: hooks.blockcypherUrl } : {}), ...(hooks.fetch ? { fetch: hooks.fetch } : {}), ...(hooks.now ? { now: hooks.now } : {}) },
+    blockcypher: { timeoutMs: 12_000, ...(tuning.cacheMs !== undefined ? { cacheMs: tuning.cacheMs } : {}), ...(bcStore ? { budgetStore: bcStore } : {}), ...(hooks.blockcypherUrl ? { baseUrl: hooks.blockcypherUrl } : {}), ...(hooks.fetch ? { fetch: hooks.fetch } : {}), ...(hooks.now ? { now: hooks.now } : {}) },
     blockchair: { timeoutMs: 8_000, ...(chStore ? { budgetStore: chStore } : {}), ...(hooks.blockchairUrl ? { baseUrl: hooks.blockchairUrl } : {}), ...(hooks.fetch ? { fetch: hooks.fetch } : {}), ...(hooks.now ? { now: hooks.now } : {}) },
     ...(hooks.now ? { now: hooks.now } : {}),
   });
