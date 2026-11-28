@@ -131,3 +131,47 @@ export function makeModal(id: string, title: string, wide = false): Modal {
     close,
   };
 }
+
+/** Wires a static <dialog class="u-modal">: opens from the given buttons; closes on the X (`[data-close]`, `.m-x`), Escape and the backdrop; returns focus to the opener. */
+export function wireDialog(dialog: HTMLDialogElement, openers: Element[]): { open(opener?: Element | null): void; close(): void } {
+  let last: Element | null = null;
+  const close = () => {
+    if (dialog.open) dialog.close();
+  };
+  const open = (o?: Element | null) => {
+    last = o ?? (document.activeElement instanceof HTMLElement ? document.activeElement : null);
+    if (!dialog.open) dialog.showModal();
+  };
+  dialog.querySelectorAll('[data-close], .m-x').forEach((b) => b.addEventListener('click', close));
+  dialog.addEventListener('click', (e) => {
+    if (e.target === dialog) close();
+  });
+  dialog.addEventListener('close', () => {
+    const o = last as HTMLElement | null;
+    last = null;
+    if (o && o.isConnected && typeof o.focus === 'function') o.focus();
+  });
+  for (const o of openers) o.addEventListener('click', () => open(o));
+  return { open, close };
+}
+
+const GEAR_PATH =
+  'M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1 0 2.83 2 2 0 0 1-2.83 0l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-2 2 2 2 0 0 1-2-2v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83 0 2 2 0 0 1 0-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1-2-2 2 2 0 0 1 2-2h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 0-2.83 2 2 0 0 1 2.83 0l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 2-2 2 2 0 0 1 2 2v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 0 2 2 0 0 1 0 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 2 2 2 2 0 0 1-2 2h-.09a1.65 1.65 0 0 0-1.51 1z';
+
+/** The quiet gear button, labelled "Advanced" (or `label`). Style: `.ap-gear` in apps.css. */
+export function gearButton(id: string, onclick: (e: Event) => void, label = 'Advanced'): HTMLButtonElement {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  svg.setAttribute('viewBox', '0 0 24 24');
+  svg.setAttribute('aria-hidden', 'true');
+  svg.setAttribute('focusable', 'false');
+  const c = document.createElementNS('http://www.w3.org/2000/svg', 'circle');
+  c.setAttribute('cx', '12');
+  c.setAttribute('cy', '12');
+  c.setAttribute('r', '3');
+  const p = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+  p.setAttribute('d', GEAR_PATH);
+  svg.append(c, p);
+  const b = el('button', { type: 'button', class: 'ap-gear', id, onclick });
+  b.append(svg, document.createTextNode(label));
+  return b;
+}

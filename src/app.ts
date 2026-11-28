@@ -1,9 +1,9 @@
 import { EsploraBackend } from '@dogejs/backends/esplora';
-import { addressNetwork, exportListJson, parseAddressList, parseListJson, type ListItem, type Network } from './addresses.js';
+import { addressNetwork, exportListJson, firstAddressStep, parseAddressList, parseListJson, type ListItem, type Network } from './addresses.js';
 import { type Config, DEFAULT_CONFIG, INTERVALS, type IntervalSec } from './config.js';
 import { exportFileName, selectRecords, toCsv, type ExportRate, type ExportSource, DIRECTION_LABEL } from './csv.js';
 import { DEMO_ITEMS, DEMO_NETWORK, DEMO_RATE_E8, DemoSource } from './demo.js';
-import { clear, copyWithFlash, downloadText, el, makeModal, put } from './dom.js';
+import { clear, copyWithFlash, downloadText, el, gearButton, makeModal, put } from './dom.js';
 import { ago, confirmationsText, hostOf, shorten } from './format.js';
 import { CURRENCY_LABEL, CURRENCY_SYMBOL, FIAT_CURRENCIES, formatDoge, formatFiat, formatScaled, isFiat, koinuToFiat, type Currency } from './money.js';
 import { qrSvg } from './qr.js';
@@ -62,6 +62,7 @@ export class WatchApp {
   private view: View = { kind: 'dash' };
   private actFilter: Dir = 'all';
   private actShown = 12;
+  private actFilterOpen = false;
   private dFilter = { dir: 'all' as Dir, from: '', to: '' };
   private dShown = 40;
   private busy = false;
@@ -81,7 +82,7 @@ export class WatchApp {
   private readonly live: HTMLElement;
   private statusChip!: HTMLElement;
   private refreshBtn!: HTMLButtonElement;
-  private readonly settings = makeModal('wa-settings', 'Settings', true);
+  private readonly settings = makeModal('wa-settings', 'Advanced', true);
   private readonly addModal = makeModal('wa-add', 'Add addresses');
   private readonly exportModal = makeModal('wa-export', 'Export transactions');
   private readonly confirmModal = makeModal('wa-confirm', 'Are you sure?');
@@ -317,18 +318,11 @@ export class WatchApp {
 
   private buildBar(): void {
     this.statusChip = el('span', { class: 'wa-chip', id: 'wa-status' });
-    this.refreshBtn = el('button', { type: 'button', class: 'u-btn alt sm', id: 'wa-refresh', onclick: () => void this.refresh(true) }, 'Refresh');
+    this.refreshBtn = el('button', { type: 'button', class: 'ap-textbtn', id: 'wa-refresh', onclick: () => void this.refresh(true) }, 'Refresh');
     put(
       this.bar,
       el('div', { class: 'wa-bar-l' }, this.statusChip),
-      el(
-        'div',
-        { class: 'wa-bar-r' },
-        this.refreshBtn,
-        el('button', { type: 'button', class: 'u-btn accent sm', id: 'wa-add-btn', onclick: (e) => this.openAdd(e.currentTarget as Element) }, 'Add addresses'),
-        el('button', { type: 'button', class: 'u-btn alt sm', id: 'wa-export-btn', onclick: (e) => this.openExport(e.currentTarget as Element) }, 'Export CSV'),
-        el('button', { type: 'button', class: 'u-btn alt sm', id: 'wa-settings-btn', onclick: (e) => this.openSettings(e.currentTarget as Element) }, 'Settings'),
-      ),
+      el('div', { class: 'wa-bar-r' }, this.refreshBtn, gearButton('wa-settings-btn', (e) => this.openSettings(e.currentTarget as Element))),
     );
   }
 
@@ -336,7 +330,7 @@ export class WatchApp {
     const has = this.items().length > 0;
     this.refreshBtn.disabled = this.busy || !has;
     this.refreshBtn.textContent = this.busy ? 'Refreshing…' : 'Refresh';
-    (this.bar.querySelector('#wa-export-btn') as HTMLButtonElement).disabled = !has;
+    this.bar.hidden = !has;
     const chip = this.statusChip;
     chip.className = 'wa-chip';
     clear(chip);
@@ -363,15 +357,15 @@ export class WatchApp {
     clear(this.notes);
     const add = (cls: string, ...kids: (Node | string)[]) => this.notes.append(el('div', { class: 'ap-notice ' + cls, role: 'note' }, ...kids));
     if (this.demo) {
-      add('is-demo', el('span', {}, 'This is a demo with simulated test network addresses. Nothing is read from a network and nothing is saved.'), el('button', { type: 'button', class: 'u-btn alt sm', id: 'wa-leave-demo', onclick: () => this.leaveDemo() }, 'Leave the demo'));
+      add('is-demo', el('span', {}, 'Demo with simulated addresses. Nothing is read from a network or saved.'), el('button', { type: 'button', class: 'u-btn alt sm', id: 'wa-leave-demo', onclick: () => this.leaveDemo() }, 'Leave the demo'));
       return;
     }
-    if (!this.deps.store.ok) add('is-warn', 'This browser would not save your list, so it will be gone when you close this page. Export it from Settings to keep a copy.');
+    if (!this.deps.store.ok) add('is-warn', 'This browser would not save your list, so it will be gone when you close this page. Export it from Advanced to keep a copy.');
     if (this.offline && this.list.length) add('is-warn', 'You are offline. Showing what was saved on ' + (this.newestSaved() ? this.dateText(this.newestSaved()) : 'this device') + '.');
     else if (this.list.length && this.pausedUntil > this.now()) {
-      add('is-warn', el('span', {}, pausedText(this.pausedUntil, this.now()) + ' Showing the last saved data.'), el('button', { type: 'button', class: 'u-btn alt sm', id: 'wa-note-settings', onclick: (e) => this.openSettings(e.currentTarget as Element) }, 'Use my own server'));
+      add('is-warn', el('span', {}, pausedText(this.pausedUntil, this.now()) + ' Showing the last saved data.'), el('button', { type: 'button', class: 'ap-textbtn', id: 'wa-note-settings', onclick: (e) => this.openSettings(e.currentTarget as Element) }, 'Change'));
     } else if (this.list.length && this.handles().length === 0) {
-      add('', el('span', {}, 'No server is set up, so balances cannot be read yet. Add your own server or check the community servers.'), el('button', { type: 'button', class: 'u-btn alt sm', id: 'wa-note-settings', onclick: (e) => this.openSettings(e.currentTarget as Element) }, 'Set up a server'));
+      add('', el('span', {}, this.network() === 'testnet' ? 'Live checking needs your own server. Showing what is saved.' : 'No server is set up, so balances cannot be read yet.'), el('button', { type: 'button', class: 'ap-textbtn', id: 'wa-note-settings', onclick: (e) => this.openSettings(e.currentTarget as Element) }, 'Change'));
     } else if (this.list.length && !this.busy) {
       if (this.usingPublic()) {
         this.notes.append(publicServiceNotice('wa-free-note', 'Turn off', () => {
@@ -383,7 +377,7 @@ export class WatchApp {
       const errs = [...this.results.values()].filter((v) => v.state === 'error' && v.error);
       if (errs.length && errs.length === this.list.length) {
         const k = (errs[0] as AddrView).error as ReadError;
-        add('is-warn', el('span', {}, k.kind === 'timeout' ? 'The server did not answer. ' : k.message + ' '), el('span', {}, 'Showing the last saved data where there is any.'), el('button', { type: 'button', class: 'u-btn alt sm', id: 'wa-retry', onclick: () => void this.refresh(true) }, 'Try again'));
+        add('is-warn', el('span', {}, k.kind === 'timeout' ? 'The server did not answer. ' : k.message + ' '), el('span', {}, 'Showing the last saved data where there is any.'), el('button', { type: 'button', class: 'ap-textbtn', id: 'wa-retry', onclick: () => void this.refresh(true) }, 'Try again'));
       }
     }
   }
@@ -405,16 +399,36 @@ export class WatchApp {
   }
 
   private emptyState(): HTMLElement {
+    const input = el('input', { type: 'text', id: 'wa-first', class: 'ap-big', autocomplete: 'off', autocapitalize: 'off', spellcheck: 'false', placeholder: 'D...', 'aria-describedby': 'wa-first-state' });
+    const state = el('p', { class: 'u-help ap-state', id: 'wa-first-state', role: 'status', 'aria-live': 'polite' }, 'Balances and recent activity appear right away.');
+    const check = () => {
+      const r = firstAddressStep(input.value, this.list, this.network());
+      if (r.kind === 'empty') {
+        state.className = 'u-help ap-state';
+        state.textContent = 'Balances and recent activity appear right away.';
+      } else if (r.kind === 'secret') {
+        input.value = '';
+        state.className = 'u-help ap-state u-bad';
+        state.textContent = r.message;
+      } else if (r.kind === 'add') {
+        state.className = 'u-help ap-state u-ok';
+        state.textContent = 'Looks good.';
+        this.addItems(r.items);
+      } else {
+        state.className = 'u-help ap-state' + (r.bad ? ' u-bad' : '');
+        state.textContent = r.message;
+      }
+    };
+    input.addEventListener('input', check);
+    input.addEventListener('paste', () => window.setTimeout(check, 0));
     return el(
       'div',
-      { class: 'ap-empty u-card flat' },
-      el('h2', { class: 'wa-h' , tabindex: '-1', 'data-focus': '' }, 'Watch addresses without keys'),
-      el('p', { class: 'u-muted' }, 'Paste any Dogecoin addresses to see their balance and history. No account, no keys. Your list stays in this browser.'),
-      el('div', { class: 'u-row' },
-        el('button', { type: 'button', class: 'u-btn accent', id: 'wa-empty-add', onclick: (e) => this.openAdd(e.currentTarget as Element) }, 'Add addresses'),
-        el('button', { type: 'button', class: 'u-btn alt', id: 'wa-empty-demo', onclick: () => this.startDemo() }, 'Try the demo'),
-        el('button', { type: 'button', class: 'u-btn alt', id: 'wa-empty-import', onclick: () => this.pickImportFile() }, 'Import a list'),
-      ),
+      { class: 'ap-one u-card' },
+      el('h2', { class: 'wa-h', tabindex: '-1', 'data-focus': '' }, 'Paste a Dogecoin address'),
+      el('label', { class: 'ap-sr', for: 'wa-first' }, 'Dogecoin address'),
+      input,
+      state,
+      el('p', { class: 'ap-quiet' }, el('button', { type: 'button', class: 'ap-textbtn', id: 'wa-empty-demo', onclick: () => this.startDemo() }, 'Try the demo'), ' · ', el('button', { type: 'button', class: 'ap-textbtn', id: 'wa-empty-more', onclick: (e) => this.openSettings(e.currentTarget as Element) }, 'Advanced')),
     );
   }
 
@@ -442,7 +456,6 @@ export class WatchApp {
     const t = totalOf(sums);
     const rate = this.rateInfo();
     const anyLoading = [...this.results.values()].some((v) => v.state === 'loading');
-    const net = this.network();
 
     const totalVals = sumSeries(loaded.map((s) => this.series(s)));
     const total = el(
@@ -457,13 +470,14 @@ export class WatchApp {
       loaded.length && rate ? el('p', { class: 'wa-fiat', id: 'wa-total-fiat' }, '≈ ' + this.fiat(t.confirmedKoinu), el('small', {}, ` ${rate.source}`)) : null,
       t.pendingKoinu !== 0n && loaded.length ? el('p', { class: 'wa-pending', id: 'wa-total-pending' }, el('span', { class: 'wa-tag' }, 'Pending'), `${t.pendingKoinu > 0n ? '+' : '−'}${formatDoge(t.pendingKoinu < 0n ? -t.pendingKoinu : t.pendingKoinu)} DOGE`, rate ? el('small', {}, ' ' + this.fiat(t.pendingKoinu)) : null) : null,
       loaded.length ? this.spark(totalVals, `Combined balance over the last ${SPARK_DAYS} days`) : null,
-      el('p', { class: 'wa-cap' }, `${this.items().length} ${this.items().length === 1 ? 'address' : 'addresses'}${net ? ' · ' + netLabel(net) : ''}${loaded.length ? ` · last ${SPARK_DAYS} days` : ''}`),
+      el('p', { class: 'wa-cap' }, `${this.items().length} ${this.items().length === 1 ? 'address' : 'addresses'}${loaded.length ? ` · last ${SPARK_DAYS} days` : ''}`),
     );
 
     const cards = el('ul', { class: 'wa-cards', 'aria-label': 'Addresses' });
     for (const it of this.items()) cards.append(el('li', {}, this.addressCard(it.address)));
 
-    const left = el('div', { class: 'wa-col' }, total, el('h2', { class: 'wa-h2', tabindex: '-1', 'data-focus': '' }, 'Addresses'), cards);
+    const addMore = this.demo ? null : el('p', { class: 'ap-quiet' }, el('button', { type: 'button', class: 'ap-textbtn', id: 'wa-add-btn', onclick: (e) => this.openAdd(e.currentTarget as Element) }, 'Add another address'));
+    const left = el('div', { class: 'wa-col' }, total, el('h2', { class: 'wa-h2', tabindex: '-1', 'data-focus': '' }, 'Addresses'), cards, addMore);
     const right = el('div', { class: 'wa-col' }, this.activityCard());
     return el('div', { class: 'wa-grid' }, left, right);
   }
@@ -477,7 +491,7 @@ export class WatchApp {
         { class: 'wa-flag', role: 'group', 'aria-label': 'Servers report different balances' },
         el('b', {}, 'Servers report different balances'),
         el('ul', {}, ...d.readings.map((r) => el('li', {}, el('span', { class: 'wa-mono' }, hostOf(r.server)), ': ', formatDoge(r.confirmedKoinu ?? 0n), ' DOGE'))),
-        el('small', {}, d.maybeBehind ? 'The servers are on different block heights, so one may simply be a block behind. Refresh in a minute.' : 'Showing the first server. Refresh, or check each server in Settings.'),
+        el('small', {}, d.maybeBehind ? 'The servers are on different block heights, so one may simply be a block behind. Refresh in a minute.' : 'Showing the first server. Refresh, or check each server in Advanced.'),
       );
     }
     if (v.state === 'error' && v.error) {
@@ -523,7 +537,9 @@ export class WatchApp {
   private activityCard(): HTMLElement {
     const all = combinedActivity(this.summaries());
     const items = all.filter((m) => this.actFilter === 'all' || (this.actFilter === 'received' ? m.direction === 'received' : m.direction !== 'received'));
-    const head = el('div', { class: 'wa-act-head' }, el('h2', { class: 'wa-h2' }, 'Activity'), this.dirFilter(this.actFilter, (d) => { this.actFilter = d; this.actShown = 12; this.renderBody(); }, 'act'));
+    const head = el('div', { class: 'wa-act-head' }, el('h2', { class: 'wa-h2' }, 'Recent activity'),
+      all.length > 0 ? el('button', { type: 'button', class: 'ap-textbtn', id: 'wa-act-filter', 'aria-expanded': String(this.actFilterOpen), onclick: () => { this.actFilterOpen = !this.actFilterOpen; this.renderBody(); } }, this.actFilterOpen ? 'Hide filter' : 'Filter') : null,
+      this.actFilterOpen ? this.dirFilter(this.actFilter, (d) => { this.actFilter = d; this.actShown = 12; this.renderBody(); }, 'act') : null);
     const list = el('ul', { class: 'wa-actlist', 'aria-label': 'Transactions, newest first' });
     if (items.length === 0) {
       const anyLoading = [...this.results.values()].some((v) => v.state === 'loading' || v.state === 'idle');
@@ -580,10 +596,26 @@ export class WatchApp {
           el('span', { class: 'wa-act-title' }, el('b', {}, DIRECTION_LABEL[m.direction]), showAddr ? el('a', { class: 'wa-act-who', href: '#a/' + m.address }, this.nameOf(m.address)) : null, m.confirmed ? null : el('span', { class: 'wa-tag' }, 'Pending')),
           el('span', { class: 'wa-act-amt' }, el('span', { class: 'wa-amt' }, el('span', { class: 'wa-sign' }, a.sign), a.text, el('span', { class: 'wa-unit' }, 'DOGE')), this.rateInfo() ? el('small', {}, this.fiat(m.deltaKoinu < 0n ? -m.deltaKoinu : m.deltaKoinu)) : null),
         ),
-        el('div', { class: 'wa-act-sub' }, when, el('span', { class: 'wa-dot', 'aria-hidden': 'true' }, '·'), el('span', {}, confirmationsText(m.confirmations)), m.feeKoinu !== undefined && m.direction !== 'received' ? el('span', { class: 'wa-fee' }, `fee ${formatDoge(m.feeKoinu)}`) : null),
-        el('div', { class: 'wa-act-tx' }, this.txCell(m)),
+        showAddr
+          ? this.compactRest(m, when)
+          : el('div', { class: 'wa-act-sub' }, when, el('span', { class: 'wa-dot', 'aria-hidden': 'true' }, '·'), el('span', {}, confirmationsText(m.confirmations)), m.feeKoinu !== undefined && m.direction !== 'received' ? el('span', { class: 'wa-fee' }, `fee ${formatDoge(m.feeKoinu)}`) : null),
+        showAddr ? null : el('div', { class: 'wa-act-tx' }, this.txCell(m)),
       ),
     );
+  }
+
+  /** Dashboard row: just the time; the transaction details open on demand. */
+  private compactRest(m: Movement, when: HTMLElement): HTMLElement {
+    const more = el('div', { class: 'wa-act-more', hidden: true },
+      el('div', { class: 'wa-act-sub' }, el('span', {}, confirmationsText(m.confirmations)), m.feeKoinu !== undefined && m.direction !== 'received' ? el('span', { class: 'wa-fee' }, `fee ${formatDoge(m.feeKoinu)}`) : null),
+      el('div', { class: 'wa-act-tx' }, this.txCell(m)));
+    const btn = el('button', { type: 'button', class: 'ap-textbtn wa-act-det', 'aria-expanded': 'false' }, 'Details');
+    btn.addEventListener('click', () => {
+      more.hidden = !more.hidden;
+      btn.setAttribute('aria-expanded', String(!more.hidden));
+      btn.textContent = more.hidden ? 'Details' : 'Hide details';
+    });
+    return el('div', {}, el('div', { class: 'wa-act-sub' }, when, btn), more);
   }
 
   /* ---------- address detail ---------- */
@@ -922,7 +954,7 @@ export class WatchApp {
     const r0 = rate();
     rateNote.textContent = r0
       ? `Values in ${r0.currency} use today's rate (${CURRENCY_SYMBOL[r0.currency as keyof typeof CURRENCY_SYMBOL]}${formatScaled(r0.priceE8, 8, 2)} per DOGE, ${r0.source.toLowerCase()}) and are labelled "at export-time rate" in the file, because past prices are not available here.`
-      : 'The file has amounts in DOGE. Choose a currency in Settings to add a value column at the export-time rate.';
+      : 'The file has amounts in DOGE. Choose a currency in Advanced to add a value column at the export-time rate.';
     scope.addEventListener('change', update);
     from.addEventListener('change', update);
     to.addEventListener('change', update);
@@ -1136,7 +1168,7 @@ export class WatchApp {
 
     m.body.append(
       group('Servers',
-        el('p', { class: 'u-help wa-first' }, 'A server reads the chain for you. On the main network the free public service is used until you add your own. With two servers, Watch shows both when they disagree.'),
+        el('p', { class: 'u-help wa-first' }, 'Balances come from a free public service until you add your own server. With two servers, Watch shows both when they disagree.'),
         freeHost,
         srvList,
         el('label', { for: 'wa-s-server' }, 'Your server'),
@@ -1144,6 +1176,12 @@ export class WatchApp {
         srvState,
         el('div', { class: 'u-row' }, commBtn),
         comm,
+      ),
+      group('Addresses',
+        el('div', { class: 'u-row' },
+          el('button', { type: 'button', class: 'u-btn alt sm', id: 'wa-s-addrs', disabled: demo, onclick: () => { m.close(); this.openAdd(opener); } }, 'Add addresses and names'),
+          el('button', { type: 'button', class: 'u-btn alt sm', id: 'wa-export-btn', disabled: this.items().length === 0, onclick: () => { m.close(); this.openExport(opener); } }, 'Export CSV'),
+        ),
       ),
       group('Currency', el('label', { for: 'wa-s-cur' }, 'Show values in'), curSel, rateWrap),
       group('Block explorer',

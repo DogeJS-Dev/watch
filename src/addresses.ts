@@ -145,3 +145,25 @@ export function parseListJson(text: string, existing: readonly { address: string
   if (p.fresh.length === 0) return { ok: false, reason: 'Nothing new in that file: every address is already in your list.' };
   return { ok: true, items: p.fresh.map((l) => ({ address: l.address, label: l.label })), network: p.network as Network };
 }
+
+export type FirstStep =
+  | { kind: 'empty' }
+  | { kind: 'secret'; message: string }
+  | { kind: 'add'; items: { address: string; label: string }[] }
+  | { kind: 'hint'; message: string; bad: boolean };
+
+/**
+ * The first-run field: one box, "Paste a Dogecoin address". A complete valid address (or several) is added at once;
+ * secrets are refused; anything else gets a calm hint, shown as an error only once it is long enough to be a whole address.
+ */
+export function firstAddressStep(text: string, existing: readonly { address: string }[] = [], existingNetwork: Network | null = null): FirstStep {
+  const t = text.trim();
+  if (!t) return { kind: 'empty' };
+  const r = parseAddressList(t, existing, existingNetwork);
+  if (r.hasSecret) return { kind: 'secret', message: 'That looks like a private key or recovery phrase, so it was cleared. Paste an address instead.' };
+  if (r.canAdd && r.fresh.length > 0) return { kind: 'add', items: r.fresh.map((l) => ({ address: l.address, label: l.label })) };
+  const bad = r.lines.find((l) => l.status !== 'ok');
+  const long = t.length >= 30;
+  if (bad && bad.status === 'invalid' && !long) return { kind: 'hint', message: 'Keep going: a Dogecoin address has 34 characters.', bad: false };
+  return { kind: 'hint', message: bad ? bad.message : 'Paste a Dogecoin address.', bad: long };
+}

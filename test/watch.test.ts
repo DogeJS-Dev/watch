@@ -468,3 +468,27 @@ describe('display helpers and server check', () => {
     expect((await checkServer({ ...src('mainnet'), getNetwork: undefined })).ok).toBe(false);
   });
 });
+
+import { firstAddressStep } from '../src/addresses.js';
+describe('first-run field', () => {
+  const ok = DEMO_ITEMS[0].address;
+  it('adds a complete valid address at once', () => {
+    const r = firstAddressStep(ok);
+    expect(r.kind).toBe('add');
+    if (r.kind === 'add') expect(r.items[0]?.address).toBe(ok);
+  });
+  it('stays quiet while typing and on empty input', () => {
+    expect(firstAddressStep('  ').kind).toBe('empty');
+    const r = firstAddressStep('D5bd');
+    expect(r.kind).toBe('hint');
+    if (r.kind === 'hint') expect(r.bad).toBe(false);
+  });
+  it('speaks up about a long invalid address', () => {
+    const r = firstAddressStep('D' + 'x'.repeat(40));
+    expect(r.kind).toBe('hint');
+    if (r.kind === 'hint') expect(r.bad).toBe(true);
+  });
+  it('refuses a recovery phrase', () => {
+    expect(firstAddressStep('abandon ability able about above absent absorb abstract absurd abuse access accident').kind).toBe('secret');
+  });
+});
