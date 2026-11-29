@@ -15,13 +15,6 @@ function boot(): void {
       main?.setAttribute('data-theme', t);
     },
   });
-  document.querySelectorAll('[data-watch-demo]').forEach((b) =>
-    b.addEventListener('click', () => {
-      app.startDemo();
-      root.scrollIntoView({ block: 'start' });
-    }),
-  );
-  if (location.hash === '#demo') app.startDemo();
   (window as unknown as { __watch?: WatchApp }).__watch = app;
 }
 

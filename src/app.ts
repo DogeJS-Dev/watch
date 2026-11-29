@@ -428,7 +428,7 @@ export class WatchApp {
       el('label', { class: 'ap-sr', for: 'wa-first' }, 'Dogecoin address'),
       input,
       state,
-      el('p', { class: 'ap-quiet' }, el('button', { type: 'button', class: 'ap-textbtn', id: 'wa-empty-demo', onclick: () => this.startDemo() }, 'Try the demo'), ' · ', el('button', { type: 'button', class: 'ap-textbtn', id: 'wa-empty-more', onclick: (e) => this.openSettings(e.currentTarget as Element) }, 'Advanced')),
+      el('p', { class: 'ap-quiet' }, el('button', { type: 'button', class: 'ap-textbtn', id: 'wa-empty-more', onclick: (e) => this.openSettings(e.currentTarget as Element) }, 'Advanced')),
     );
   }
 
