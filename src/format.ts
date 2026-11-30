@@ -31,3 +31,23 @@ export function hostOf(url: string): string {
     return url;
   }
 }
+
+/** Heading for a day of activity: "Today", "Yesterday", a weekday for the last week, else the date. Local calendar days. */
+export function dayLabel(ms: number, now: number, locale?: string): string {
+  const start = (t: number): number => {
+    const d = new Date(t);
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  };
+  const diff = Math.round((start(now) - start(ms)) / 86_400_000);
+  if (diff <= 0) return 'Today';
+  if (diff === 1) return 'Yesterday';
+  if (diff < 7) return new Date(ms).toLocaleDateString(locale, { weekday: 'long' });
+  return new Date(ms).toLocaleDateString(locale, { year: new Date(ms).getFullYear() === new Date(now).getFullYear() ? undefined : 'numeric', month: 'short', day: 'numeric' });
+}
+
+/** Local calendar day key (YYYY-MM-DD) used to group activity. */
+export function dayKey(ms: number): string {
+  const d = new Date(ms);
+  const p = (n: number): string => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+}

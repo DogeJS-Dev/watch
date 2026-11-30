@@ -2,6 +2,11 @@
 
 Nothing has been published to npm yet, so 0.1.0 is not a published release. The date is when the first version was built.
 
+## 0.3.0 (2026-11-29)
+
+### Added
+- Recent activity is grouped by day ("Today", "Yesterday", a weekday, then the date) with the time on each row. Pending transactions sit under "Waiting for a block". `dayLabel` and `dayKey` in `format.ts`. Tests 60 -> 62. Stored data and formats unchanged.
+
 ## 0.2.0 (2026-11-28)
 
 ### Added

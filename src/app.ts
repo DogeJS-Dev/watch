@@ -4,7 +4,7 @@ import { type Config, DEFAULT_CONFIG, INTERVALS, type IntervalSec } from './conf
 import { exportFileName, selectRecords, toCsv, type ExportRate, type ExportSource, DIRECTION_LABEL } from './csv.js';
 import { DEMO_ITEMS, DEMO_NETWORK, DEMO_RATE_E8, DemoSource } from './demo.js';
 import { clear, copyWithFlash, downloadText, el, gearButton, makeModal, put } from './dom.js';
-import { ago, confirmationsText, hostOf, shorten } from './format.js';
+import { ago, confirmationsText, dayKey, dayLabel, hostOf, shorten } from './format.js';
 import { CURRENCY_LABEL, CURRENCY_SYMBOL, FIAT_CURRENCIES, formatDoge, formatFiat, formatScaled, isFiat, koinuToFiat, type Currency } from './money.js';
 import { qrSvg } from './qr.js';
 import { RateFeed, type FetchFn } from './rate.js';
@@ -545,7 +545,15 @@ export class WatchApp {
       const anyLoading = [...this.results.values()].some((v) => v.state === 'loading' || v.state === 'idle');
       list.append(el('li', { class: 'wa-act-empty' }, all.length === 0 ? (anyLoading ? 'Reading transactions…' : this.handles().length === 0 && !this.demo ? 'Transactions appear here once a server is set up.' : 'No transactions yet.') : 'No transactions match this filter.'));
     }
-    for (const m of items.slice(0, this.actShown)) list.append(this.actRow(m, true));
+    let lastDay = '';
+    for (const m of items.slice(0, this.actShown)) {
+      const key = m.time === undefined ? 'pending' : dayKey(m.time);
+      if (key !== lastDay) {
+        lastDay = key;
+        list.append(el('li', { class: 'wa-dayhead' }, m.time === undefined ? 'Waiting for a block' : dayLabel(m.time, this.now())));
+      }
+      list.append(this.actRow(m, true, m.time !== undefined));
+    }
     const more = items.length > this.actShown ? el('button', { type: 'button', class: 'u-btn alt sm wa-more', id: 'wa-act-more', onclick: () => { this.actShown += 30; this.renderBody(); } }, `Show more (${items.length - this.actShown} left)`) : null;
     return el('section', { class: 'wa-actcard u-card flat', 'aria-label': 'Combined activity' }, head, list, more);
   }
@@ -583,10 +591,10 @@ export class WatchApp {
     return { sign: m.deltaKoinu > 0n ? '+' : m.deltaKoinu < 0n ? '−' : '', text: formatDoge(abs) };
   }
 
-  private actRow(m: Movement, showAddr: boolean): HTMLElement {
+  private actRow(m: Movement, showAddr: boolean, timeOnly = false): HTMLElement {
     const a = this.amountText(m);
     const cls = m.direction === 'received' ? 'is-in' : m.direction === 'sent' ? 'is-out' : 'is-self';
-    const when = m.time !== undefined ? el('time', { datetime: new Date(m.time).toISOString(), title: new Date(m.time).toISOString() }, this.dateText(m.time)) : el('span', {}, 'Waiting for a block');
+    const when = m.time !== undefined ? el('time', { datetime: new Date(m.time).toISOString(), title: this.dateText(m.time) }, timeOnly ? new Date(m.time).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }) : this.dateText(m.time)) : el('span', {}, 'Waiting for a block');
     return el(
       'li',
       { class: 'wa-act ' + cls },
@@ -693,7 +701,7 @@ export class WatchApp {
       const a = this.amountText(m);
       const cls = m.direction === 'received' ? 'is-in' : m.direction === 'sent' ? 'is-out' : 'is-self';
       tb.append(el('tr', { class: cls },
-        el('td', { 'data-label': 'Date' }, m.time !== undefined ? el('time', { datetime: new Date(m.time).toISOString(), title: new Date(m.time).toISOString() }, this.dateText(m.time)) : 'Waiting for a block'),
+        el('td', { 'data-label': 'Date' }, m.time !== undefined ? el('time', { datetime: new Date(m.time).toISOString(), title: this.dateText(m.time) }, this.dateText(m.time)) : 'Waiting for a block'),
         el('td', { 'data-label': 'Direction' }, el('span', { class: 'wa-dirtxt' }, DIRECTION_LABEL[m.direction]), m.feeKoinu !== undefined && m.direction !== 'received' ? el('small', { class: 'wa-fee' }, ` fee ${formatDoge(m.feeKoinu)}`) : null),
         el('td', { class: 'num wa-amt', 'data-label': 'Amount' }, el('span', { class: 'wa-amtv' }, a.sign + a.text), this.rateInfo() ? el('small', { class: 'wa-sub' }, this.fiat(m.deltaKoinu < 0n ? -m.deltaKoinu : m.deltaKoinu)) : null),
         el('td', { class: 'num', 'data-label': 'Balance after' }, formatDoge(m.runningKoinu)),

@@ -73,7 +73,7 @@ The source it shares with [shop-mode](https://github.com/DogeJS-Dev/shop-mode) a
 
 ## Status
 
-Version 0.2.0. It is not published to npm yet. It has had no external security review. It is tested with unit tests and in a headless browser against fake servers. It has not been run against a real Esplora or electrs-doge server (the community servers were unreachable during development), and nothing has been run against the real Dogecoin network. Balances are computed from the history a server reports, and a server can report wrong data. The free public service it uses for main network addresses (BlockCypher) is free and public, not run by DogeJS, and was built from captured responses; it has never been used with a real address.
+Version 0.3.0. It is not published to npm yet. It has had no external security review. It is tested with unit tests and in a headless browser against fake servers. It has not been run against a real Esplora or electrs-doge server (the community servers were unreachable during development), and nothing has been run against the real Dogecoin network. Balances are computed from the history a server reports, and a server can report wrong data. The free public service it uses for main network addresses (BlockCypher) is free and public, not run by DogeJS, and was built from captured responses; it has never been used with a real address.
 
 ## Contributing
 

@@ -492,3 +492,21 @@ describe('first-run field', () => {
     expect(firstAddressStep('abandon ability able about above absent absorb abstract absurd abuse access accident').kind).toBe('secret');
   });
 });
+
+describe('activity days', () => {
+  const now = new Date(2026, 10, 29, 15, 0).getTime();
+  const at = (d: number, h = 9): number => new Date(2026, 10, d, h, 0).getTime();
+  it('labels today, yesterday, a weekday, then the date', async () => {
+    const { dayLabel, dayKey } = await import('../src/format.js');
+    expect(dayLabel(at(29, 1), now, 'en-US')).toBe('Today');
+    expect(dayLabel(at(28, 23), now, 'en-US')).toBe('Yesterday');
+    expect(dayLabel(at(25), now, 'en-US')).toBe('Wednesday');
+    expect(dayLabel(at(10), now, 'en-US')).toBe('Nov 10');
+    expect(dayLabel(new Date(2025, 11, 31).getTime(), now, 'en-US')).toBe('Dec 31, 2025');
+    expect(dayKey(at(3))).toBe('2026-11-03');
+  });
+  it('a time just after midnight and one just before are different days', async () => {
+    const { dayKey } = await import('../src/format.js');
+    expect(dayKey(new Date(2026, 10, 29, 0, 1).getTime())).not.toBe(dayKey(new Date(2026, 10, 28, 23, 59).getTime()));
+  });
+});

@@ -175,3 +175,13 @@ export function gearButton(id: string, onclick: (e: Event) => void, label = 'Adv
   b.append(svg, document.createTextNode(label));
   return b;
 }
+
+/** Offers a Blob as a file download. */
+export function downloadBlob(name: string, blob: Blob): void {
+  const url = URL.createObjectURL(blob);
+  const a = el('a', { href: url, download: name, class: 'ap-offscreen' });
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
