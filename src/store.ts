@@ -5,13 +5,16 @@ export const browserStorage = (): StorageLike | null => probeStorage('dogejs.wat
 import { addressNetwork, cleanLabel, MAX_ADDRESSES, type ListItem } from './addresses.js';
 import { DEFAULT_CONFIG, sanitizeConfig, type Config } from './config.js';
 import type { RateQuote } from './rate.js';
+import { sanitizeSeen, type Seen } from './fresh.js';
 import type { AddressSummary, Direction, Movement } from './txs.js';
 
 export const K_CONFIG = 'dogejs.watch.config';
 export const K_LIST = 'dogejs.watch.list';
 export const K_CACHE = 'dogejs.watch.cache';
 export const K_RATES = 'dogejs.watch.rates';
-export const ALL_KEYS = [K_CONFIG, K_LIST, K_CACHE, K_RATES] as const;
+/** Received payments already seen on this device (for the "New" highlight). */
+export const K_SEEN = 'dogejs.watch.seen';
+export const ALL_KEYS = [K_CONFIG, K_LIST, K_CACHE, K_RATES, K_SEEN] as const;
 /** Movements kept per address in the saved copy. */
 export const CACHE_MOVEMENTS = 300;
 
@@ -181,6 +184,13 @@ export class Store {
   }
 
   /** Removes everything this page stored. Returns true when nothing is left behind (also true when nothing could be stored in the first place). */
+  /** null before the first visit with data: then everything shown is taken as seen. */
+  loadSeen(): Seen | null {
+    return sanitizeSeen(this.parse(K_SEEN));
+  }
+  saveSeen(s: Seen): boolean {
+    return this.write(K_SEEN, JSON.stringify(s));
+  }
   eraseAll(): boolean {
     for (const k of ALL_KEYS) this.mem.delete(k);
     if (!this.storage) return true;

@@ -36,6 +36,7 @@ Named exports of `@dogejs/watch` (no DOM is touched on import):
 
 - `addresses`: `parseAddressList` (one address per line with an optional label; mixed networks and secrets are flagged, not read), label cleaning.
 - `txs`, `series`, `compare`: turning an address history into transactions, running balances, chart series, and comparing what several servers report.
+- `fresh`: `findNew`, `markSeen`, `refreshPlan`, `planText` (which received payments are new since the visitor last looked; how often Watch may refresh within the free allowance).
 - `csv`: `toCsv` and its helpers, with the export range and an optional fiat rate column.
 - `servers`, `sync`, `store`, `config`, `rate`, `money`, `format`, `secrets`, `qr`, `demo`: server checks and sync, browser storage, settings, rates, formatting, the secret guard, QR drawing and the demo data.
 
@@ -43,7 +44,7 @@ Named exports of `@dogejs/watch` (no DOM is touched on import):
 
 ## Status
 
-Version 0.3.1 (says "Could not update" when a read fails; recent activity grouped by day), not published to npm. Not audited. Tested with unit tests and in a headless browser against fake servers. It has not been run against a real Esplora or electrs-doge server (the community servers were unreachable during development), and nothing has been run against the real Dogecoin network. Balances are computed from the history a server reports and a server can report wrong data; with several servers the page flags disagreement. The page can fetch a fiat exchange rate from CoinGecko, uses the free public service (BlockCypher, built from its captured responses) for main network addresses unless you turn it off, and offers a short list of community servers; all are visible in its settings.
+Version 0.4.0 (new payments are marked New, with an optional sound or notification; Advanced shows the refresh arithmetic within the free allowance), not published to npm. Not audited. Tested with unit tests and in a headless browser against fake servers. It has not been run against a real Esplora or electrs-doge server (the community servers were unreachable during development), and nothing has been run against the real Dogecoin network. Balances are computed from the history a server reports and a server can report wrong data; with several servers the page flags disagreement. The page can fetch a fiat exchange rate from CoinGecko, uses the free public service (BlockCypher, built from its captured responses) for main network addresses unless you turn it off, and offers a short list of community servers; all are visible in its settings.
 
 ## Licence
 

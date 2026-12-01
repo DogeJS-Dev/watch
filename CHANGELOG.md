@@ -2,6 +2,19 @@
 
 Nothing has been published to npm yet, so 0.1.0 is not a published release. The date is when the first version was built.
 
+## 0.4.0 (2026-12-01)
+
+### Added
+- New payments: a received payment that arrived since you last looked is marked New (and the total card says "+X DOGE in N payments since you last looked", with Mark as seen). An address added to the list never counts as new; neither does the history on the very first visit.
+- Advanced, "New payments": Highlight only (default), Highlight and a short sound, or Sound and a notification. Notifications are asked for once, only when you pick that option; if the browser says no, sound is used. With notifications on, Watch keeps checking while the tab is in the background and puts the count in the tab title.
+- Advanced shows the refresh arithmetic in one line, for example "3 addresses: about 4 requests per refresh, every 5 minutes (slowed down to fit) = about 48 an hour. The free service allows 100 an hour and 1,000 a day ...".
+
+### Changed
+- Advanced, Servers: with the free service in use and no server of your own, the list says "No server of your own. Main network addresses are read through the free service above." (it said "nothing new is read", which was not true).
+
+### Storage
+- New key `dogejs.watch.seen` (addresses already shown and received txids already seen, at most 3,000), erased with everything else. Settings gain an optional `alerts` field (default "off"); older settings load unchanged.
+
 ## 0.3.1 (2026-11-30)
 
 ### Changed

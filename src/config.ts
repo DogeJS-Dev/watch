@@ -27,7 +27,11 @@ export interface Config {
    * server of your own. On by default (Watch only reads); one tap turns it off.
    */
   freeService: boolean;
+  /** New payments: only highlighted ('off'), with a short sound, or with sound and a browser notification. Optional field (0.4.0). */
+  alerts: Alerts;
 }
+export const ALERTS = ['off', 'sound', 'notify'] as const;
+export type Alerts = (typeof ALERTS)[number];
 
 export const DEFAULT_CONFIG: Config = {
   version: 1,
@@ -39,6 +43,7 @@ export const DEFAULT_CONFIG: Config = {
   intervalSec: 120,
   theme: 'light',
   freeService: true,
+  alerts: 'off',
 };
 
 /** Reads a stored value back into a valid Config, field by field. Anything wrong falls back to the default for that field. */
@@ -60,6 +65,7 @@ export function sanitizeConfig(raw: unknown): Config {
   if (typeof r.intervalSec === 'number' && (INTERVALS as readonly number[]).includes(r.intervalSec)) c.intervalSec = r.intervalSec as IntervalSec;
   if (r.theme === 'dark' || r.theme === 'light') c.theme = r.theme;
   if (r.freeService === false) c.freeService = false;
+  if (typeof r.alerts === 'string' && (ALERTS as readonly string[]).includes(r.alerts)) c.alerts = r.alerts as Alerts;
   if (r.manualRates && typeof r.manualRates === 'object') {
     for (const [k, v] of Object.entries(r.manualRates as Record<string, unknown>)) {
       if (isFiat(k) && typeof v === 'string' && /^\d{1,18}$/.test(v) && BigInt(v) > 0n) c.manualRates[k] = v;

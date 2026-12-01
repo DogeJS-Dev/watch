@@ -17,6 +17,8 @@ import { PUBLIC_SERVICE_URL, budgetLine, isPublicService, makePublicService, pau
 import { publicServiceNotice, publicServiceRow } from '../shared/server-ui.js';
 import { checkServer, readAddress, type ChainSource, type ReadError, type ReadResult, type ServerHandle } from './sync.js';
 import { combinedActivity, totalOf, type AddressSummary, type Movement } from './txs.js';
+import { findNew, markSeen, planText, refreshPlan, type Seen } from './fresh.js';
+import { ALERTS, type Alerts } from './config.js';
 
 export interface AppDeps {
   root: HTMLElement;
@@ -74,6 +76,14 @@ export class WatchApp {
   private publicBackend: ReturnType<typeof makePublicService> | undefined;
   /** Set when the free service's budget is used up: no automatic refresh before then. */
   private pausedUntil = 0;
+  /** Received payments seen on this device; null until the first read (then everything shown counts as seen). */
+  private seen: Seen | null = null;
+  /** Payments that arrived since the visitor last looked (highlighted as New for this visit). */
+  private freshIds = new Set<string>();
+  private freshSum = 0n;
+  private firstRead = true;
+  private unseenWhileHidden = 0;
+  private readonly baseTitle = typeof document !== 'undefined' ? document.title : '';
 
   private readonly app: HTMLElement;
   private readonly bar: HTMLElement;
@@ -109,7 +119,15 @@ export class WatchApp {
     window.addEventListener('hashchange', () => this.route());
     window.addEventListener('online', () => { this.offline = false; this.renderNotes(); void this.refresh(false); });
     window.addEventListener('offline', () => { this.offline = true; this.renderAll(); });
-    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') this.tick(); });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') {
+        this.unseenWhileHidden = 0;
+        document.title = this.baseTitle;
+        this.tick();
+      } else this.commitSeen();
+    });
+    window.addEventListener('pagehide', () => this.commitSeen());
+    this.seen = deps.store.loadSeen();
     window.setInterval(() => this.tick(), 20_000);
     this.offline = typeof navigator !== 'undefined' && navigator.onLine === false;
     this.route(true);
@@ -215,9 +233,7 @@ export class WatchApp {
   }
   /** Seconds between automatic refreshes: yours, or slower for the free service so it uses at most about 60 requests an hour. */
   private intervalSec(): number {
-    const s = this.cfg.intervalSec;
-    if (s <= 0 || !this.usingPublic()) return s;
-    return Math.max(s, 300, Math.ceil((3600 * (this.list.length + 1)) / 60));
+    return refreshPlan(this.list.length, this.cfg.intervalSec, this.usingPublic()).sec;
   }
 
   private handles(): ServerHandle[] {
@@ -245,7 +261,8 @@ export class WatchApp {
   /* ---------- refresh ---------- */
 
   private tick(): void {
-    if (this.demo || this.busy || document.visibilityState !== 'visible') return;
+    // Hidden tabs wait, unless the visitor asked for notifications (then the check carries on in the background).
+    if (this.demo || this.busy || (document.visibilityState !== 'visible' && this.cfg.alerts !== 'notify')) return;
     const s = this.intervalSec();
     if (this.pausedUntil > this.now()) return;
     if (s > 0 && this.list.length && this.now() - this.lastRefresh >= s * 1000) void this.refresh(false);
@@ -290,12 +307,65 @@ export class WatchApp {
     const paused = [...this.results.values()].map((v) => v.error).find((e) => e?.kind === 'paused');
     this.pausedUntil = paused?.retryAt ?? 0;
     if (!this.demo) this.deps.store.saveCache(this.cache);
+    if (!this.demo) this.noteNew();
     this.lastRefresh = this.now();
     this.busy = false;
     this.updateBar();
     this.renderAll();
     if (manual) this.say('Updated.');
     void this.refreshRate();
+  }
+
+  /* ---------- new payments ---------- */
+
+  /** After a refresh: finds received payments not seen before, highlights them, and (from the second read of a visit) alerts. */
+  private noteNew(): void {
+    const read = [...this.results.entries()].filter(([, v]) => v.state === 'ok' && v.summary).map(([a]) => a);
+    if (!read.length) return;
+    const received = combinedActivity(this.summaries()).filter((m) => m.direction === 'received');
+    const first = this.seen === null;
+    const r = findNew(this.seen ?? { addrs: [], txids: [] }, first ? [] : received, read);
+    // First visit ever: everything already there counts as seen.
+    this.seen = first ? markSeen(r.seen, received.map((m) => m.txid)) : r.seen;
+    const fresh = r.fresh.filter((m) => !this.freshIds.has(m.txid));
+    for (const m of fresh) {
+      this.freshIds.add(m.txid);
+      this.freshSum += m.deltaKoinu;
+    }
+    this.deps.store.saveSeen(this.seen);
+    const ring = fresh.length > 0 && !this.firstRead;
+    this.firstRead = false;
+    if (!ring) return;
+    const sum = fresh.reduce((a, m) => a + m.deltaKoinu, 0n);
+    const who = [...new Set(fresh.map((m) => this.nameOf(m.address)))].join(', ');
+    const text = `Received ${formatDoge(sum)} DOGE` + (fresh.length > 1 ? ` in ${fresh.length} payments` : '');
+    this.say(`${text}, ${who}.`);
+    if (document.visibilityState !== 'visible') {
+      this.unseenWhileHidden += fresh.length;
+      document.title = `(${this.unseenWhileHidden}) ${this.baseTitle}`;
+    }
+    if (this.cfg.alerts === 'sound' || this.cfg.alerts === 'notify') chime();
+    if (this.cfg.alerts === 'notify' && document.visibilityState !== 'visible' && typeof Notification !== 'undefined' && Notification.permission === 'granted') {
+      try {
+        new Notification(text, { body: who, tag: 'dogejs-watch', icon: '/images/icon-180.png' });
+      } catch {
+        /* some browsers only allow notifications from a service worker; the sound and the tab title still tell */
+      }
+    }
+  }
+
+  /** The visitor has had the page in front of them: what was new is now seen (it stays highlighted until they leave). */
+  private commitSeen(): void {
+    if (this.demo || !this.seen || this.freshIds.size === 0) return;
+    this.seen = markSeen(this.seen, this.freshIds);
+    this.deps.store.saveSeen(this.seen);
+  }
+
+  private markAllSeen(): void {
+    this.commitSeen();
+    this.freshIds.clear();
+    this.freshSum = 0n;
+    this.renderBody();
   }
 
   /* ---------- routing ---------- */
@@ -490,6 +560,7 @@ export class WatchApp {
           ? el('p', { class: 'wa-big is-wait' }, '—')
           : el('p', { class: 'wa-big', id: 'wa-total' }, formatDoge(t.confirmedKoinu), el('span', { class: 'wa-unit' }, 'DOGE')),
       loaded.length && rate ? el('p', { class: 'wa-fiat', id: 'wa-total-fiat' }, '≈ ' + this.fiat(t.confirmedKoinu), el('small', {}, ` ${this.rateLabel()}`)) : null,
+      this.freshIds.size > 0 ? el('p', { class: 'wa-newline', id: 'wa-new' }, el('span', { class: 'wa-tag wa-new' }, 'New'), `+${formatDoge(this.freshSum)} DOGE in ${this.freshIds.size} payment${this.freshIds.size === 1 ? '' : 's'} since you last looked`, el('button', { type: 'button', class: 'ap-textbtn', id: 'wa-new-seen', onclick: () => this.markAllSeen() }, 'Mark as seen')) : null,
       t.pendingKoinu !== 0n && loaded.length ? el('p', { class: 'wa-pending', id: 'wa-total-pending' }, el('span', { class: 'wa-tag' }, 'Pending'), `${t.pendingKoinu > 0n ? '+' : '−'}${formatDoge(t.pendingKoinu < 0n ? -t.pendingKoinu : t.pendingKoinu)} DOGE`, rate ? el('small', {}, ' ' + this.fiat(t.pendingKoinu)) : null) : null,
       loaded.length ? this.spark(totalVals, `Combined balance over the last ${SPARK_DAYS} days`) : null,
       el('p', { class: 'wa-cap' }, `${this.items().length} ${this.items().length === 1 ? 'address' : 'addresses'}${loaded.length ? ` · last ${SPARK_DAYS} days` : ''}`),
@@ -618,13 +689,14 @@ export class WatchApp {
     const a = this.amountText(m);
     const cls = m.direction === 'received' ? 'is-in' : m.direction === 'sent' ? 'is-out' : 'is-self';
     const when = m.time !== undefined ? el('time', { datetime: new Date(m.time).toISOString(), title: this.dateText(m.time) }, timeOnly ? new Date(m.time).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }) : this.dateText(m.time)) : el('span', {}, 'Waiting for a block');
+    const isNew = this.freshIds.has(m.txid) && m.direction === 'received';
     return el(
       'li',
-      { class: 'wa-act ' + cls },
+      { class: 'wa-act ' + cls + (isNew ? ' is-new' : '') },
       el('span', { class: 'wa-dir', 'aria-hidden': 'true' }, m.direction === 'received' ? '↓' : m.direction === 'sent' ? '↑' : '⇄'),
       el('div', { class: 'wa-act-main' },
         el('div', { class: 'wa-act-top' },
-          el('span', { class: 'wa-act-title' }, el('b', {}, DIRECTION_LABEL[m.direction]), showAddr ? el('a', { class: 'wa-act-who', href: '#a/' + m.address }, this.nameOf(m.address)) : null, m.confirmed ? null : el('span', { class: 'wa-tag' }, 'Pending')),
+          el('span', { class: 'wa-act-title' }, el('b', {}, DIRECTION_LABEL[m.direction]), showAddr ? el('a', { class: 'wa-act-who', href: '#a/' + m.address }, this.nameOf(m.address)) : null, m.confirmed ? null : el('span', { class: 'wa-tag' }, 'Pending'), isNew ? el('span', { class: 'wa-tag wa-new' }, 'New') : null),
           el('span', { class: 'wa-act-amt' }, el('span', { class: 'wa-amt' }, el('span', { class: 'wa-sign' }, a.sign), a.text, el('span', { class: 'wa-unit' }, 'DOGE')), this.rateInfo() ? el('small', {}, this.fiat(m.deltaKoinu < 0n ? -m.deltaKoinu : m.deltaKoinu)) : null),
         ),
         showAddr
@@ -1030,7 +1102,7 @@ export class WatchApp {
         srvList.append(el('li', { class: 'u-help' }, 'The demo uses two simulated servers.'));
         return;
       }
-      if (this.cfg.servers.length === 0) srvList.append(el('li', { class: 'u-help' }, 'No server yet. Without one, saved data is shown and nothing new is read.'));
+      if (this.cfg.servers.length === 0) srvList.append(el('li', { class: 'u-help' }, this.cfg.freeService ? 'No server of your own. Main network addresses are read through the free service above.' : 'No server yet. Without one, saved data is shown and nothing new is read.'));
       for (const s of this.cfg.servers) {
         srvList.append(el('li', { class: 'u-set' }, el('div', {}, el('b', { class: 'wa-mono' }, hostOf(s.url)), el('small', {}, netLabel(s.network))),
           el('button', { type: 'button', class: 'u-btn alt sm', 'aria-label': 'Remove server ' + hostOf(s.url), onclick: () => { this.cfg = { ...this.cfg, servers: this.cfg.servers.filter((x) => x !== s) }; this.persist(); drawServers(); this.renderAll(); } }, 'Remove')));
@@ -1183,7 +1255,48 @@ export class WatchApp {
     // Interval and theme
     const intSel = el('select', { id: 'wa-s-interval', 'aria-label': 'Refresh interval' });
     for (const s of INTERVALS) intSel.append(el('option', { value: String(s), selected: s === this.cfg.intervalSec }, s === 0 ? 'Only when I press Refresh' : s === 60 ? 'Every minute' : `Every ${s / 60} minutes`));
-    intSel.addEventListener('change', () => { this.cfg = { ...this.cfg, intervalSec: Number(intSel.value) as IntervalSec }; this.persist(); });
+    const planLine = el('p', { class: 'u-help wa-plan', id: 'wa-s-plan', role: 'status', 'aria-live': 'polite' });
+    const drawPlan = (): void => { planLine.textContent = planText(this.list.length, refreshPlan(this.list.length, this.cfg.intervalSec, this.usingPublic()), this.usingPublic()); };
+    drawPlan();
+    intSel.addEventListener('change', () => { this.cfg = { ...this.cfg, intervalSec: Number(intSel.value) as IntervalSec }; this.persist(); drawPlan(); });
+    const alertSel = el('select', { id: 'wa-s-alerts', 'aria-labelledby': 'wa-s-alerts-l' });
+    const ALERT_TEXT: Record<Alerts, string> = { off: 'Highlight only', sound: 'Highlight and a short sound', notify: 'Sound and a notification' };
+    for (const a of ALERTS) alertSel.append(el('option', { value: a, selected: a === this.cfg.alerts }, ALERT_TEXT[a]));
+    const alertState = el('p', { class: 'u-help', id: 'wa-s-alerts-state', role: 'status', 'aria-live': 'polite' });
+    const alertHelp = (): void => {
+      alertState.textContent = this.cfg.alerts === 'notify'
+        ? 'Watch keeps checking while this tab is in the background and shows a notification for each new payment. Keep the tab open.'
+        : this.cfg.alerts === 'sound' ? 'A short chime when a refresh finds a new payment.' : 'New payments are marked New. Nothing plays.';
+    };
+    alertHelp();
+    alertSel.addEventListener('change', async () => {
+      const want = alertSel.value as Alerts;
+      if (want === 'notify') {
+        if (typeof Notification === 'undefined') {
+          alertSel.value = 'sound';
+          this.cfg = { ...this.cfg, alerts: 'sound' };
+          this.persist();
+          alertState.textContent = 'This browser cannot show notifications here. Sound is on instead.';
+          return;
+        }
+        alertState.textContent = 'Your browser will ask once whether this page may show notifications.';
+        let perm = Notification.permission;
+        if (perm === 'default') {
+          try { perm = await Notification.requestPermission(); } catch { perm = 'denied'; }
+        }
+        if (perm !== 'granted') {
+          alertSel.value = 'sound';
+          this.cfg = { ...this.cfg, alerts: 'sound' };
+          this.persist();
+          alertState.textContent = 'Notifications are not allowed for this page, so sound is on instead. You can allow them in the site settings of your browser.';
+          return;
+        }
+      }
+      this.cfg = { ...this.cfg, alerts: want };
+      this.persist();
+      if (want !== 'off') chime();
+      alertHelp();
+    });
     const theme = el('input', { type: 'checkbox', class: 'u-switch', id: 'wa-s-dark', role: 'switch', 'aria-labelledby': 'wa-s-dark-l' });
     theme.checked = this.cfg.theme === 'dark';
     theme.addEventListener('change', () => {
@@ -1225,7 +1338,10 @@ export class WatchApp {
         exTestState,
       ),
       group('Refresh and appearance',
-        el('div', { class: 'u-set' }, el('div', {}, el('b', {}, 'Refresh while this tab is open'), el('small', {}, 'Paused when the tab is hidden')), intSel),
+        el('div', { class: 'u-set' }, el('div', {}, el('b', {}, 'Refresh while this tab is open'), el('small', {}, 'Paused when the tab is hidden, unless notifications are on')), intSel),
+        planLine,
+        el('div', { class: 'u-set' }, el('div', { id: 'wa-s-alerts-l' }, el('b', {}, 'New payments'), el('small', {}, 'Marked New until you have seen them')), alertSel),
+        alertState,
         el('div', { class: 'u-set' }, el('div', { id: 'wa-s-dark-l' }, el('b', {}, 'Dark theme'), el('small', {}, 'Easier on the eyes at night')), theme),
       ),
       group('Your list',
@@ -1258,6 +1374,9 @@ export class WatchApp {
     this.handleCache.clear();
     this.feed = new RateFeed(this.deps.fetchFn, this.deps.now);
     this.lastRefresh = 0;
+    this.seen = null;
+    this.freshIds.clear();
+    this.freshSum = 0n;
     this.view = { kind: 'dash' };
     history.replaceState(null, '', location.pathname + location.search);
     this.deps.onTheme?.('light');
@@ -1276,3 +1395,28 @@ export class WatchApp {
   }
 }
 
+
+/** A short two-note chime made in the browser (no sound file). Quiet, and silent where audio is not allowed yet. */
+function chime(): void {
+  try {
+    const AC = (globalThis as unknown as { AudioContext?: typeof AudioContext; webkitAudioContext?: typeof AudioContext }).AudioContext ?? (globalThis as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
+    if (!AC) return;
+    const ctx = new AC();
+    const t0 = ctx.currentTime;
+    for (const [i, f] of [[0, 880], [1, 1318.5]] as const) {
+      const o = ctx.createOscillator();
+      const g = ctx.createGain();
+      o.type = 'sine';
+      o.frequency.value = f;
+      g.gain.setValueAtTime(0, t0 + i * 0.16);
+      g.gain.linearRampToValueAtTime(0.12, t0 + i * 0.16 + 0.02);
+      g.gain.exponentialRampToValueAtTime(0.0001, t0 + i * 0.16 + 0.45);
+      o.connect(g).connect(ctx.destination);
+      o.start(t0 + i * 0.16);
+      o.stop(t0 + i * 0.16 + 0.5);
+    }
+    setTimeout(() => void ctx.close().catch(() => undefined), 1200);
+  } catch {
+    /* no audio: the highlight still shows */
+  }
+}
