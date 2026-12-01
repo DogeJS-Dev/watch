@@ -2,6 +2,15 @@
 
 Nothing has been published to npm yet, so 0.1.0 is not a published release. The date is when the first version was built.
 
+## 0.3.1 (2026-11-30)
+
+### Changed
+- The bar says "Could not update" (amber dot) instead of "Updated just now" when the last read failed for every address; the reason is said once, in the notice, not again on every card.
+- An address without a name shows its short form once (no second copy on the right).
+- First screen: as narrow as the other apps' forms, with the same gear "Advanced" button.
+- The rate source reads "CoinGecko, 17:24" on screen (the exported CSV keeps the exact time).
+- 4 tests (66 in all). Stored data and formats unchanged.
+
 ## 0.3.0 (2026-11-29)
 
 ### Added

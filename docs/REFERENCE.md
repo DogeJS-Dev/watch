@@ -43,7 +43,7 @@ Named exports of `@dogejs/watch` (no DOM is touched on import):
 
 ## Status
 
-Version 0.3.0 (recent activity is grouped by day), not published to npm. Not audited. Tested with unit tests and in a headless browser against fake servers. It has not been run against a real Esplora or electrs-doge server (the community servers were unreachable during development), and nothing has been run against the real Dogecoin network. Balances are computed from the history a server reports and a server can report wrong data; with several servers the page flags disagreement. The page can fetch a fiat exchange rate from CoinGecko, uses the free public service (BlockCypher, built from its captured responses) for main network addresses unless you turn it off, and offers a short list of community servers; all are visible in its settings.
+Version 0.3.1 (says "Could not update" when a read fails; recent activity grouped by day), not published to npm. Not audited. Tested with unit tests and in a headless browser against fake servers. It has not been run against a real Esplora or electrs-doge server (the community servers were unreachable during development), and nothing has been run against the real Dogecoin network. Balances are computed from the history a server reports and a server can report wrong data; with several servers the page flags disagreement. The page can fetch a fiat exchange rate from CoinGecko, uses the free public service (BlockCypher, built from its captured responses) for main network addresses unless you turn it off, and offers a short list of community servers; all are visible in its settings.
 
 ## Licence
 

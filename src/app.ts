@@ -160,6 +160,17 @@ export class WatchApp {
     if (!q) return null;
     return { currency: c, priceE8: BigInt(q.priceE8), source: `${q.source}, fetched ${new Date(q.fetchedAt).toISOString().replace(/\.\d{3}Z$/, 'Z')}` };
   }
+  /** The rate's source for the screen: "CoinGecko, 14:05" (the exported file keeps the exact ISO time). */
+  private rateLabel(): string {
+    const r = this.rateInfo();
+    if (!r) return '';
+    const q = !this.demo && isFiat(this.cfg.currency) && !this.cfg.manualRates[this.cfg.currency] ? this.feed.get(this.cfg.currency) : null;
+    if (!q) return r.source;
+    const d = new Date(q.fetchedAt);
+    const today = new Date(this.now()).toDateString() === d.toDateString();
+    const when = today ? d.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }) : this.dateText(q.fetchedAt);
+    return `${q.source}, ${when}`;
+  }
   private fiat(koinu: bigint): string {
     const r = this.rateInfo();
     if (!r || !isFiat(r.currency)) return '';
@@ -345,6 +356,9 @@ export class WatchApp {
       chip.append('No addresses yet');
     } else if (this.handles().length === 0) {
       chip.append('No server yet');
+    } else if (this.lastRefresh && this.allFailed()) {
+      chip.classList.add('is-warn');
+      chip.append('Could not update');
     } else if (this.lastRefresh) {
       chip.classList.add('is-ok');
       chip.append(`Updated ${ago(this.lastRefresh, this.now())}`);
@@ -382,6 +396,13 @@ export class WatchApp {
     }
   }
 
+  /** True when the last read failed for every address in the list (then the bar says so instead of "Updated"). */
+  private allFailed(): boolean {
+    const items = this.items();
+    if (!items.length) return false;
+    return items.every((i) => this.results.get(i.address)?.state === 'error');
+  }
+
   private newestSaved(): number {
     let n = 0;
     for (const v of this.results.values()) if (v.savedAt && v.savedAt > n) n = v.savedAt;
@@ -392,6 +413,7 @@ export class WatchApp {
     const active = document.activeElement as HTMLElement | null;
     const fk = active && this.body.contains(active) ? active.dataset.fk : undefined;
     clear(this.body);
+    this.app.classList.toggle('is-empty', this.items().length === 0);
     if (this.items().length === 0) this.body.append(this.emptyState());
     else if (this.view.kind === 'addr') this.body.append(this.detailView(this.view.address));
     else this.body.append(this.dashboard());
@@ -428,7 +450,7 @@ export class WatchApp {
       el('label', { class: 'ap-sr', for: 'wa-first' }, 'Dogecoin address'),
       input,
       state,
-      el('p', { class: 'ap-quiet' }, el('button', { type: 'button', class: 'ap-textbtn', id: 'wa-empty-more', onclick: (e) => this.openSettings(e.currentTarget as Element) }, 'Advanced')),
+      el('div', { class: 'wa-first-bar' }, gearButton('wa-empty-more', (e) => this.openSettings(e.currentTarget as Element))),
     );
   }
 
@@ -467,7 +489,7 @@ export class WatchApp {
         : loaded.length === 0
           ? el('p', { class: 'wa-big is-wait' }, '—')
           : el('p', { class: 'wa-big', id: 'wa-total' }, formatDoge(t.confirmedKoinu), el('span', { class: 'wa-unit' }, 'DOGE')),
-      loaded.length && rate ? el('p', { class: 'wa-fiat', id: 'wa-total-fiat' }, '≈ ' + this.fiat(t.confirmedKoinu), el('small', {}, ` ${rate.source}`)) : null,
+      loaded.length && rate ? el('p', { class: 'wa-fiat', id: 'wa-total-fiat' }, '≈ ' + this.fiat(t.confirmedKoinu), el('small', {}, ` ${this.rateLabel()}`)) : null,
       t.pendingKoinu !== 0n && loaded.length ? el('p', { class: 'wa-pending', id: 'wa-total-pending' }, el('span', { class: 'wa-tag' }, 'Pending'), `${t.pendingKoinu > 0n ? '+' : '−'}${formatDoge(t.pendingKoinu < 0n ? -t.pendingKoinu : t.pendingKoinu)} DOGE`, rate ? el('small', {}, ' ' + this.fiat(t.pendingKoinu)) : null) : null,
       loaded.length ? this.spark(totalVals, `Combined balance over the last ${SPARK_DAYS} days`) : null,
       el('p', { class: 'wa-cap' }, `${this.items().length} ${this.items().length === 1 ? 'address' : 'addresses'}${loaded.length ? ` · last ${SPARK_DAYS} days` : ''}`),
@@ -495,6 +517,7 @@ export class WatchApp {
       );
     }
     if (v.state === 'error' && v.error) {
+      if (this.allFailed() && !this.offline) return v.summary && v.savedAt ? el('div', { class: 'wa-flag is-err' }, el('small', {}, `Showing the copy saved ${ago(v.savedAt, this.now())}.`)) : null;
       return el('div', { class: 'wa-flag is-err' }, el('span', {}, v.error.kind === 'no-server' ? 'No server is set up.' : v.error.kind === 'timeout' ? 'The server did not answer.' : v.error.message), v.summary && v.savedAt ? el('small', {}, ` Showing the copy saved ${ago(v.savedAt, this.now())}.`) : null);
     }
     return null;
@@ -506,7 +529,7 @@ export class WatchApp {
     const rate = this.rateInfo();
     const body: (Node | string | null)[] = [];
     body.push(
-      el('span', { class: 'wa-ac-top' }, el('b', { class: 'wa-ac-name' }, this.nameOf(address)), el('span', { class: 'wa-mono wa-ac-addr' }, shorten(address, 8, 6))),
+      el('span', { class: 'wa-ac-top' }, el('b', { class: 'wa-ac-name' }, this.nameOf(address)), this.labelOf(address) ? el('span', { class: 'wa-mono wa-ac-addr' }, shorten(address, 8, 6)) : null),
     );
     if (s) {
       body.push(
@@ -1100,7 +1123,7 @@ export class WatchApp {
       rateWrap.append(...rateControls({
         id: 'wa-s',
         currency: c,
-        line: r ? `1 DOGE = ${CURRENCY_SYMBOL[c]}${formatScaled(r.priceE8, 8, 2)} · ${r.source}` : 'No live rate yet.',
+        line: r ? `1 DOGE = ${CURRENCY_SYMBOL[c]}${formatScaled(r.priceE8, 8, 2)} · ${this.rateLabel()}` : 'No live rate yet.',
         manualText: mv ? formatScaled(BigInt(mv), 8, 2) : '',
         refresh: async () => {
           const ok = this.feed.canRefresh() ? await this.feed.refresh() : null;

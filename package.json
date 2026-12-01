@@ -1,6 +1,6 @@
 {
   "name": "@dogejs/watch",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Watch-only Dogecoin portfolio page: balances, history and an activity feed from addresses you paste, with CSV export. No keys, no account. Static files only.",
   "keywords": [
     "dogecoin",
