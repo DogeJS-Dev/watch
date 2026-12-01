@@ -14,3 +14,4 @@ export * from './secrets.js';
 export * from './qr.js';
 export * from './format.js';
 export * from './fresh.js';
+export * from './addlink.js';

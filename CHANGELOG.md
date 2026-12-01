@@ -2,6 +2,22 @@
 
 Nothing has been published to npm yet, so 0.1.0 is not a published release. The date is when the first version was built.
 
+## 0.5.0 (2026-12-01)
+
+### Added
+- Add from a link: opening `/watch/app/#add=<address>` (optionally `&name=<name>`, several addresses separated by commas, at most 10) shows a small card, "Add this address to your watch list?", with each address in full (first and last characters emphasised) and the buttons Add and Not now. Nothing is added, and no chain service is asked, before the tap; the `#add=` part is then removed from the address bar. Invalid and wrong-network addresses are refused with one line each, an address already in the list is named, names are plain text, and a link holding a private key or recovery phrase is refused and removed from the address bar at once. The DogeJS Vault links here after a paper vault is made. `parseAddLink`, `isAddLink`, `addressParts`, `addressFromScan` in `addlink.ts`.
+- "Scan a QR code" on the first screen and in "Add addresses", where the browser has a barcode reader and a camera (Chrome and Edge on Android and macOS). Payment QR codes (`dogecoin:D...?amount=...`) and Watch links give their address; a QR code holding a secret is refused.
+
+### Changed
+- "Add addresses": an address already in your list (or given twice) is said calmly, no longer shown as an error.
+- The privacy line under the list: "Watch only reads public data. The service it asks learns which addresses you look up."
+
+### Tests
+- 70 -> 87 unit tests (`test/addlink.test.ts`), and a browser test `e2e/addlink.py` (Chrome, 390 touch and 1360: card, no request before the tap, fragment never reaches the server, Add, Not now, already listed, invalid, wrong network, hostile name, secret, 10-address cap, scan with a stand-in barcode reader and a fake camera).
+
+### Storage
+- Unchanged. A list added from a link is stored exactly like a pasted one.
+
 ## 0.4.0 (2026-12-01)
 
 ### Added

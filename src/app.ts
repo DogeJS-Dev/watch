@@ -19,6 +19,8 @@ import { checkServer, readAddress, type ChainSource, type ReadError, type ReadRe
 import { combinedActivity, totalOf, type AddressSummary, type Movement } from './txs.js';
 import { findNew, markSeen, planText, refreshPlan, type Seen } from './fresh.js';
 import { ALERTS, type Alerts } from './config.js';
+import { addressFromScan, addressParts, isAddLink, parseAddLink, type AddLink } from './addlink.js';
+import { looksSecret } from './secrets.js';
 
 export interface AppDeps {
   root: HTMLElement;
@@ -89,6 +91,9 @@ export class WatchApp {
   private readonly bar: HTMLElement;
   private readonly notes: HTMLElement;
   private readonly body: HTMLElement;
+  private readonly linkBox: HTMLElement;
+  /** An add link waiting for the visitor's tap (nothing is added before that). */
+  private pendingLink: AddLink | null = null;
   private readonly live: HTMLElement;
   private statusChip!: HTMLElement;
   private refreshBtn!: HTMLButtonElement;
@@ -96,6 +101,8 @@ export class WatchApp {
   private readonly addModal = makeModal('wa-add', 'Add addresses');
   private readonly exportModal = makeModal('wa-export', 'Export transactions');
   private readonly confirmModal = makeModal('wa-confirm', 'Are you sure?');
+  private readonly scanModal = makeModal('wa-scan', 'Scan a QR code');
+  private stopScan: (() => void) | null = null;
   private settingsRate?: () => void;
 
   constructor(private readonly deps: AppDeps) {
@@ -110,9 +117,11 @@ export class WatchApp {
     this.bar = el('div', { class: 'wa-bar' });
     this.notes = el('div', { class: 'ap-notices' });
     this.body = el('div', { class: 'wa-body' });
+    this.linkBox = el('div', { class: 'wa-linkbox' });
     this.live = el('p', { class: 'ap-offscreen', role: 'status', 'aria-live': 'polite' });
-    put(this.app, this.bar, this.notes, this.body, el('p', { class: 'wa-priv' }, 'A server you ask about an address learns that you are interested in it.'), this.live);
-    deps.root.append(this.app, this.settings.dialog, this.addModal.dialog, this.exportModal.dialog, this.confirmModal.dialog);
+    put(this.app, this.bar, this.notes, this.linkBox, this.body, el('p', { class: 'wa-priv' }, 'Watch only reads public data. The service it asks learns which addresses you look up.'), this.live);
+    deps.root.append(this.app, this.settings.dialog, this.addModal.dialog, this.exportModal.dialog, this.confirmModal.dialog, this.scanModal.dialog);
+    this.scanModal.dialog.addEventListener('close', () => this.stopScan?.());
     deps.onTheme?.(this.cfg.theme);
 
     this.buildBar();
@@ -371,6 +380,12 @@ export class WatchApp {
   /* ---------- routing ---------- */
 
   private route(first = false): void {
+    if (isAddLink(location.hash)) {
+      this.readLink();
+      void first;
+      this.linkBox.querySelector<HTMLElement>('#wa-link-h')?.focus();
+      return;
+    }
     const m = /^#a\/([A-Za-z0-9]+)$/.exec(location.hash);
     const addr = m?.[1];
     const prev = this.view;
@@ -388,12 +403,147 @@ export class WatchApp {
     }
   }
 
+  /* ---------- add from a link (#add=...) ---------- */
+
+  private dropFragment(): void {
+    if (location.hash) history.replaceState(null, '', location.pathname + location.search);
+  }
+
+  /** Reads an add link into a confirmation card. Nothing is added here, and nothing is fetched. */
+  private readLink(): void {
+    const link = parseAddLink(location.hash, this.list, this.list.length ? this.network() : null);
+    // A secret must not stay in the address bar even for a moment; anything else stays until the visitor decides.
+    if (link.secret) this.dropFragment();
+    this.pendingLink = link;
+    this.view = { kind: 'dash' };
+    this.renderAll();
+  }
+
+  private closeLink(message?: string): void {
+    this.pendingLink = null;
+    this.dropFragment();
+    clear(this.linkBox);
+    if (message) this.say(message);
+    this.renderAll();
+    this.body.querySelector<HTMLElement>('[data-focus]')?.focus({ preventScroll: true });
+  }
+
+  private renderLink(): void {
+    clear(this.linkBox);
+    const link = this.pendingLink;
+    if (!link) return;
+    const n = link.fresh.length;
+    const title = n === 0 ? 'Nothing to add from this link' : n === 1 ? 'Add this address to your watch list?' : `Add these ${n} addresses to your watch list?`;
+    const rows = el('ul', { class: 'wa-linkrows' });
+    for (const r of link.rows) {
+      const p = addressParts(r.address);
+      const ok = r.status === 'ok';
+      const soft = r.status === 'known' || r.status === 'duplicate';
+      rows.append(
+        el(
+          'li',
+          { class: ok ? 'is-ok' : soft ? 'is-known' : 'is-bad' },
+          el('code', { class: 'wa-linkaddr' }, el('b', {}, p.head), p.middle, el('b', {}, p.tail)),
+          ok && r.label ? el('span', { class: 'wa-linkname' }, 'Name: ', r.label) : null,
+          r.message ? el('span', { class: soft ? 'u-help wa-linkmsg' : 'u-bad wa-linkmsg' }, r.message) : null,
+        ),
+      );
+    }
+    const card = el(
+      'section',
+      { class: 'wa-linkcard u-card', id: 'wa-link', 'aria-labelledby': 'wa-link-h' },
+      el('h2', { class: 'wa-h', id: 'wa-link-h', tabindex: '-1' }, title),
+      link.rows.length ? rows : null,
+      link.capped ? el('p', { class: 'u-help', id: 'wa-link-capped' }, 'A link adds at most 10 addresses, so the rest were not read.') : null,
+      link.problem && n === 0 ? el('p', { class: link.secret || !link.rows.every((r) => r.status === 'known' || r.status === 'duplicate') ? 'u-bad' : 'u-help', id: 'wa-link-problem' }, link.problem) : null,
+      n > 0 ? el('p', { class: 'u-help wa-linkwhy' }, 'Nothing is added until you tap Add. Compare the first and last characters with the address you expect.') : null,
+      el(
+        'div',
+        { class: 'u-row wa-linkbtns' },
+        n > 0
+          ? el('button', { type: 'button', class: 'u-btn accent', id: 'wa-link-add', onclick: () => { const items = link.fresh; this.pendingLink = null; this.dropFragment(); this.addItems(items); this.say(`Added ${items.length} ${items.length === 1 ? 'address' : 'addresses'}.`); this.body.querySelector<HTMLElement>('[data-focus]')?.focus({ preventScroll: true }); } }, n === 1 ? 'Add' : `Add ${n}`)
+          : null,
+        el('button', { type: 'button', class: 'u-btn alt', id: 'wa-link-no', onclick: () => this.closeLink() }, n > 0 ? 'Not now' : 'OK'),
+      ),
+    );
+    this.linkBox.append(card);
+  }
+
+  /* ---------- scan a QR code (where the browser can) ---------- */
+
+  private canScan(): boolean {
+    const w = window as unknown as { BarcodeDetector?: unknown };
+    return typeof w.BarcodeDetector === 'function' && typeof navigator.mediaDevices?.getUserMedia === 'function';
+  }
+
+  private scanButton(id: string, into: () => HTMLInputElement | HTMLTextAreaElement, after?: () => void): HTMLButtonElement | null {
+    if (!this.canScan()) return null;
+    return el('button', { type: 'button', class: 'u-btn alt sm wa-scanbtn', id, onclick: (e: Event) => void this.scan(e.currentTarget as Element, into, after) }, 'Scan a QR code');
+  }
+
+  /** Reads one QR code with the camera and puts the address it holds into a field (the field's own checks then run). */
+  private async scan(opener: Element, into: () => HTMLInputElement | HTMLTextAreaElement, after?: () => void): Promise<void> {
+    const m = this.scanModal;
+    clear(m.body);
+    clear(m.foot);
+    const video = el('video', { class: 'wa-scanvideo', playsinline: true, muted: true, 'aria-label': 'Camera view' }) as HTMLVideoElement;
+    const msg = el('p', { class: 'u-help', id: 'wa-scan-msg', role: 'status', 'aria-live': 'polite' }, 'Point the camera at the QR code of the address. Only the address is read.');
+    m.body.append(video, msg);
+    m.foot.append(el('button', { type: 'button', class: 'u-btn alt', id: 'wa-scan-stop', onclick: () => m.close() }, 'Cancel'));
+    m.open(opener);
+    let stream: MediaStream;
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment' }, audio: false });
+    } catch {
+      msg.textContent = 'The camera could not be started. Type or paste the address instead.';
+      return;
+    }
+    let live = true;
+    this.stopScan = () => {
+      live = false;
+      stream.getTracks().forEach((t) => t.stop());
+      video.srcObject = null;
+      this.stopScan = null;
+    };
+    if (!m.dialog.open) return this.stopScan();
+    video.srcObject = stream;
+    await video.play().catch(() => undefined);
+    const Det = (window as unknown as { BarcodeDetector: new (o: { formats: string[] }) => { detect(v: HTMLVideoElement): Promise<{ rawValue: string }[]> } }).BarcodeDetector;
+    const det = new Det({ formats: ['qr_code'] });
+    const tick = async (): Promise<void> => {
+      if (!live) return;
+      try {
+        const raw = (await det.detect(video))[0]?.rawValue;
+        if (raw) {
+          if (looksSecret(raw) || looksSecret(addressFromScan(raw))) {
+            msg.className = 'u-bad';
+            msg.textContent = 'That QR code holds a private key or recovery phrase, so it was not read. Scan the address instead.';
+            window.setTimeout(() => void tick(), 1500);
+            return;
+          }
+          const field = into();
+          const got = addressFromScan(raw);
+          field.value = field instanceof HTMLTextAreaElement && field.value.trim() ? field.value.replace(/\s*$/, '\n') + got : got;
+          m.close();
+          field.dispatchEvent(new Event('input', { bubbles: true }));
+          after?.();
+          return;
+        }
+      } catch {
+        /* keep looking */
+      }
+      window.setTimeout(() => void tick(), 250);
+    };
+    void tick();
+  }
+
   /* ---------- rendering ---------- */
 
   private renderAll(): void {
     this.app.dataset.theme = this.cfg.theme;
     this.updateBar();
     this.renderNotes();
+    this.renderLink();
     this.renderBody();
   }
 
@@ -484,7 +634,10 @@ export class WatchApp {
     const fk = active && this.body.contains(active) ? active.dataset.fk : undefined;
     clear(this.body);
     this.app.classList.toggle('is-empty', this.items().length === 0);
-    if (this.items().length === 0) this.body.append(this.emptyState());
+    // While an add link waits for a decision, its card is the one thing on an empty screen (one main action).
+    if (this.items().length === 0) {
+      if (!this.pendingLink) this.body.append(this.emptyState());
+    }
     else if (this.view.kind === 'addr') this.body.append(this.detailView(this.view.address));
     else this.body.append(this.dashboard());
     if (fk) this.body.querySelector<HTMLElement>(`[data-fk="${fk}"]`)?.focus({ preventScroll: true });
@@ -520,7 +673,7 @@ export class WatchApp {
       el('label', { class: 'ap-sr', for: 'wa-first' }, 'Dogecoin address'),
       input,
       state,
-      el('div', { class: 'wa-first-bar' }, gearButton('wa-empty-more', (e) => this.openSettings(e.currentTarget as Element))),
+      el('div', { class: 'wa-first-bar' }, this.scanButton('wa-first-scan', () => input), gearButton('wa-empty-more', (e) => this.openSettings(e.currentTarget as Element))),
     );
   }
 
@@ -929,6 +1082,10 @@ export class WatchApp {
           if (!labels.has(l.address)) labels.set(l.address, l.label);
           inp.addEventListener('input', () => labels.set(l.address, inp.value));
           li.append(el('span', { class: 'u-ok wa-paddr' }, el('span', { class: 'wa-mono' }, shorten(l.address, 10, 8)), el('small', {}, ' ' + netLabel(l.network ?? ''))), inp);
+        } else if (l.status === 'known' || l.status === 'duplicate') {
+          // Harmless: already watched (or given twice). Said calmly, not as an error, and it does not block adding the rest.
+          li.className = 'is-known';
+          li.append(el('span', { class: 'wa-paddr' }, el('span', { class: 'wa-mono' }, shorten(l.address, 10, 8))), el('small', { class: 'wa-pmsg u-help' }, l.message));
         } else {
           li.append(el('span', { class: 'u-bad wa-paddr' }, el('span', { class: 'wa-mono' }, l.address ? shorten(l.address, 10, 8) : `Line ${l.line}`)), el('small', { class: 'wa-pmsg' }, l.message));
         }
@@ -956,7 +1113,7 @@ export class WatchApp {
       ta,
       el('p', { class: 'u-help', id: 'wa-add-help' }, 'Paste one or many. Watch-only: no private keys or recovery phrases are needed or accepted.'),
       preview,
-      el('div', { class: 'u-row wa-import-row' }, el('button', { type: 'button', class: 'u-btn alt sm', id: 'wa-import', onclick: () => { m.close(); this.pickImportFile(); } }, 'Import a list file')),
+      el('div', { class: 'u-row wa-import-row' }, this.scanButton('wa-add-scan', () => ta, () => ta.focus()), el('button', { type: 'button', class: 'u-btn alt sm', id: 'wa-import', onclick: () => { m.close(); this.pickImportFile(); } }, 'Import a list file')),
     );
     m.foot.append(el('button', { type: 'button', class: 'u-btn alt', onclick: () => m.close() }, 'Cancel'), addBtn);
     m.open(opener);
