@@ -16,8 +16,22 @@
 //   .fx-sec                        is-done when its fields are filled and none is refused.
 // toast(text): the short dark pill at the bottom, the same as the other apps.
 
+import { FLOW_EN, readField } from './form-flow.js';
+
 type Ctl = HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement;
 const DONE = 'fxReady';
+let okSeq = 0;
+/** The words for the check mark, read by screen readers ("Looks good"), from the page's flow strings if it has them. */
+function okWord(from: Element): string {
+  const node = from.closest('[data-fx-flow]')?.querySelector('script[data-fx-strings]');
+  try {
+    const o = node?.textContent ? (JSON.parse(node.textContent) as { ok?: string }) : null;
+    if (o && typeof o.ok === 'string') return o.ok;
+  } catch {
+    /* English */
+  }
+  return FLOW_EN.ok;
+}
 
 function ctlOf(field: Element): Ctl | null {
   return field.querySelector<Ctl>('.fx-control input:not([type=file]):not([type=hidden]), .fx-control textarea, .fx-control select, input:not([type=file]):not([type=hidden]):not([type=checkbox]):not([type=radio]), textarea, select');
@@ -79,15 +93,43 @@ function wireField(field: HTMLElement): void {
     sync();
   };
   let short: HTMLElement | null = null;
+  // every typed field gets the green check at its end, and a word for screen readers while it shows
+  const ctl = field.querySelector('.fx-control');
+  const typed = !!c && !(c instanceof HTMLSelectElement) && !(c instanceof HTMLInputElement && ['range', 'color', 'date', 'number'].includes(c.type));
+  if (ctl && typed && !ctl.querySelector('.fx-mark')) {
+    const m = document.createElement('span');
+    m.className = 'fx-mark';
+    m.setAttribute('aria-hidden', 'true');
+    ctl.append(m);
+  }
+  let okNote: HTMLElement | null = null;
+  if (c && typed) {
+    okNote = document.createElement('span');
+    okNote.className = 'ap-sr fx-oknote';
+    okNote.id = (c.id || 'fx') + '-fxok' + ++okSeq;
+    okNote.hidden = true;
+    okNote.textContent = okWord(field);
+    field.append(okNote);
+  }
+  let pause: ReturnType<typeof setTimeout> | undefined;
   function sync(): void {
     const ok = !!state && state.classList.contains('u-ok');
     const bad = !!state && state.classList.contains('u-bad');
     if (bad && c && !c.value && !field.classList.contains('is-touched')) field.classList.add('is-touched'); // e.g. a pasted secret was cleared
-    field.classList.toggle('is-ok', ok && filled(c));
+    const good = readField(field) === 'ok' && filled(c);
+    field.classList.toggle('is-ok', good && (ok || typed));
     field.classList.toggle('is-bad', bad);
     if (c) {
       if (bad && field.classList.contains('is-touched')) c.setAttribute('aria-invalid', 'true');
       else c.removeAttribute('aria-invalid');
+      if (okNote) {
+        // the page's own line already says it when it is an "ok" line
+        const say = field.classList.contains('is-ok') && !ok;
+        const ids = (c.getAttribute('aria-describedby') ?? '').split(/\s+/).filter((x) => x && x !== okNote.id);
+        if (say) ids.push(okNote.id);
+        if (ids.length) c.setAttribute('aria-describedby', ids.join(' '));
+        else c.removeAttribute('aria-describedby');
+      }
     }
     if (field.hasAttribute('data-fx-addr')) {
       const parts = ok && c ? shortParts(c.value) : null;
@@ -109,6 +151,8 @@ function wireField(field: HTMLElement): void {
     }
     const sec = field.closest('.fx-sec');
     if (sec) markSection(sec as HTMLElement);
+    const msec = field.closest('.fx-msec');
+    if (msec) markSection(msec as HTMLElement);
   }
   syncs.add(sync);
   if (c) {
@@ -118,7 +162,14 @@ function wireField(field: HTMLElement): void {
     });
     c.addEventListener('paste', () => setTimeout(touch, 0));
     if (c instanceof HTMLSelectElement) c.addEventListener('change', touch);
-    c.addEventListener('input', () => setTimeout(sync, 0));
+    c.addEventListener('input', () => {
+      setTimeout(sync, 0);
+      // a calm hint after a pause in typing, never red while the person types
+      if (pause) clearTimeout(pause);
+      pause = setTimeout(() => {
+        if (c.value.trim() && field.classList.contains('is-bad') && document.activeElement === c) touch();
+      }, 1600);
+    });
   }
   if (state) new MutationObserver(sync).observe(state, { attributes: true, attributeFilter: ['class'], childList: true, characterData: true, subtree: true });
   sync();
@@ -349,7 +400,7 @@ export function enhanceForms(root: ParentNode = document): void {
   root.querySelectorAll<HTMLElement>('[data-fx-badge-for]').forEach(wireBadge);
   root.querySelectorAll<HTMLElement>('.fx-tabs').forEach(wireTabs);
   root.querySelectorAll<HTMLElement>('.fx-drop').forEach(wireDrop);
-  root.querySelectorAll<HTMLElement>('.fx-sec').forEach(markSection);
+  root.querySelectorAll<HTMLElement>('.fx-sec, .fx-msec').forEach(markSection);
   if (!docWired && typeof document !== 'undefined') {
     docWired = true;
     // values the page sets by itself (Edit from My pages, Start again) fire no events: look again after any action
