@@ -28,7 +28,7 @@ export function renderCommunityRows(host: HTMLElement, servers: readonly Communi
 }
 
 /**
- * The "Free public service (BlockCypher)" row shown above the community servers, main network only.
+ * The "Free public services" row shown above the community servers, main network only.
  * It is checked (network and latest block) only when `probe` is true, that is, once the person has
  * entered an address: the page never contacts the service before that. `inUse` shows "In use" with a
  * one-tap "Stop using it"; otherwise "Use this". `budget()` is the quiet "N of 100 requests left this hour" line.
@@ -49,7 +49,7 @@ export function publicServiceRow(o: {
   const row = el(
     'div',
     { class: 'u-set', id: o.id },
-    el('div', {}, el('b', {}, 'Free public service (BlockCypher)'), el('small', {}, 'Main network only. No account or key. Limited to about 100 requests an hour from your connection.'), el('small', {}, 'The service sees the addresses you look up.'), budget, el('br'), state),
+    el('div', {}, el('b', {}, 'Free public services'), el('small', {}, 'Main network only. No account or key. Dogechain, SoChain, BlockCypher and Blockchair: when one is busy, the next one answers.'), el('small', {}, 'The services see the addresses you look up.'), budget, el('br'), state),
     el('div', {}, useBtn, stopBtn),
   );
   if (o.inUse) state.append(el('span', { class: 'u-ok' }, 'In use'));
@@ -72,7 +72,7 @@ export function publicServiceNotice(id: string, switchLabel: string, onSwitch: (
   return el(
     'p',
     { class: 'u-help', id },
-    `Using the free public service (BlockCypher). The service sees the addresses you look up.${extra ? ' ' + extra : ''} `,
+    `Using the free public services. They see the addresses you look up.${extra ? ' ' + extra : ''} `,
     el('button', { type: 'button', class: 'u-btn alt sm', id: `${id}-switch`, onclick: () => onSwitch() }, switchLabel),
   );
 }

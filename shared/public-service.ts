@@ -10,11 +10,11 @@ import type { StorageLike } from './storage.js';
 /** The URL the apps store for "the free public service". It is BlockCypher's own API root. */
 export const PUBLIC_SERVICE_URL = 'https://api.blockcypher.com/v1/doge/main';
 /** Every origin the free public service contacts (connection policies must allow both). */
-export const PUBLIC_SERVICE_ORIGINS: readonly string[] = ['https://api.blockcypher.com', 'https://api.blockchair.com'];
-export const PUBLIC_SERVICE_LABEL = 'Free public service (BlockCypher)';
+export const PUBLIC_SERVICE_ORIGINS: readonly string[] = ['https://dogechain.com', 'https://sochain.com', 'https://api.blockcypher.com', 'https://api.blockchair.com'];
+export const PUBLIC_SERVICE_LABEL = 'Free public services';
 export const PUBLIC_SERVICE_PRIVACY = 'The service sees the addresses you look up.';
 /** localStorage keys of the shared budgets. */
-export const BUDGET_KEYS = { blockcypher: 'dogejs.free-service.blockcypher', blockchair: 'dogejs.free-service.blockchair' } as const;
+export const BUDGET_KEYS = { blockcypher: 'dogejs.free-service.blockcypher', blockchair: 'dogejs.free-service.blockchair', sochain: 'dogejs.free-service.sochain', dogechain: 'dogejs.free-service.dogechain' } as const;
 
 export function isPublicService(url: string | undefined | null): boolean {
   return typeof url === 'string' && url.replace(/\/+$/, '') === PUBLIC_SERVICE_URL;
@@ -59,7 +59,19 @@ export interface PublicServiceTuning {
 export function makePublicService(storage: StorageLike | null, hooks: PublicServiceTestHooks = {}, tuning: PublicServiceTuning = {}): PublicServiceBackend {
   const bcStore = budgetStore(storage, BUDGET_KEYS.blockcypher);
   const chStore = budgetStore(storage, BUDGET_KEYS.blockchair);
+  // 0.4: outside tests the pool also has Dogechain.com and SoChain, asked first. These pages poll an address,
+  // and Dogechain's limit is per minute (120), so it goes first; BlockCypher's 100 an hour is kept for last.
+  const soStore = budgetStore(storage, BUDGET_KEYS.sochain);
+  const dcStore = budgetStore(storage, BUDGET_KEYS.dogechain);
+  const pool = hooks.fetch || hooks.blockcypherUrl
+    ? {}
+    : {
+        dogechain: { timeoutMs: 12_000, ...(tuning.cacheMs !== undefined ? { cacheMs: tuning.cacheMs } : {}), ...(dcStore ? { budgetStore: dcStore } : {}) },
+        sochain: { timeoutMs: 12_000, ...(tuning.cacheMs !== undefined ? { cacheMs: tuning.cacheMs } : {}), ...(soStore ? { budgetStore: soStore } : {}) },
+        order: { reads: ['dogechain', 'sochain', 'blockcypher'] as const, utxos: ['sochain', 'blockcypher'] as const },
+      };
   return new PublicServiceBackend({
+    ...pool,
     blockcypher: { timeoutMs: 12_000, ...(tuning.cacheMs !== undefined ? { cacheMs: tuning.cacheMs } : {}), ...(bcStore ? { budgetStore: bcStore } : {}), ...(hooks.blockcypherUrl ? { baseUrl: hooks.blockcypherUrl } : {}), ...(hooks.fetch ? { fetch: hooks.fetch } : {}), ...(hooks.now ? { now: hooks.now } : {}) },
     blockchair: { timeoutMs: 8_000, ...(chStore ? { budgetStore: chStore } : {}), ...(hooks.blockchairUrl ? { baseUrl: hooks.blockchairUrl } : {}), ...(hooks.fetch ? { fetch: hooks.fetch } : {}), ...(hooks.now ? { now: hooks.now } : {}) },
     ...(hooks.now ? { now: hooks.now } : {}),

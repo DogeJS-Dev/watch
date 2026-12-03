@@ -60,7 +60,7 @@ describe('Watch with the free public service', () => {
     expect(fake.state.counts.blockcypher).toBeGreaterThan(0);
     expect(root.textContent).toContain('42.00');
     const note = root.querySelector('#wa-free-note') as HTMLElement;
-    expect(note.textContent).toContain('Using the free public service (BlockCypher). The service sees the addresses you look up.');
+    expect(note.textContent).toContain('Using the free public services. They see the addresses you look up.');
     (root.querySelector('#wa-free-note-switch') as HTMLButtonElement).click();
     expect(JSON.parse(storage.getItem('dogejs.watch.config') as string).freeService).toBe(false);
     const before = fake.state.counts.blockcypher;
@@ -98,8 +98,8 @@ describe('Watch with the free public service', () => {
     await idle(app);
     app.openSettings(root);
     const row = document.getElementById('wa-s-free') as HTMLElement;
-    expect(row.textContent).toContain('Free public service (BlockCypher)');
-    expect(row.textContent).toContain('The service sees the addresses you look up.');
+    expect(row.textContent).toContain('Free public services');
+    expect(row.textContent).toContain('The services see the addresses you look up.');
     expect(document.getElementById('wa-s-free-budget')?.textContent).toMatch(/^\d+ of 100 free requests left this hour\.$/);
     expect(document.getElementById('wa-s-free-state')?.textContent).toBe('In use');
     const t = setup({ addresses: ['nUCAGGgZEPN1QyknmQe1oAku817bQAFKFt'] });

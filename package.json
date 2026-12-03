@@ -1,6 +1,6 @@
 {
   "name": "@dogejs/watch",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Watch-only Dogecoin portfolio page: balances, history and an activity feed from addresses you paste, with CSV export. No keys, no account. Static files only.",
   "keywords": [
     "dogecoin",
@@ -53,7 +53,7 @@
     "prepare": "node -e \"if(!require('fs').existsSync('build.mjs'))process.exit(0);require('child_process').execSync('npm run build',{stdio:'inherit'})\""
   },
   "dependencies": {
-    "@dogejs/backends": "github:DogeJS-Dev/backends#v0.3.0",
+    "@dogejs/backends": "github:DogeJS-Dev/backends#v0.4.0",
     "@dogejs/core": "github:DogeJS-Dev/core#v0.4.1",
     "qrcode-generator": "^1.4.4"
   },
